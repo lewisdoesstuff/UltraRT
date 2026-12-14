@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+- Fixed a DirectX 12 resource-state barrier bug in the native inline `RayQuery` bridge (volumetrics and lit particles) and invalidated cached acceleration-structure addresses on scene changes; added `-ultrart-norq` to fall back to the `.raytrace` passes for troubleshooting.
+- Hardened viewmodel ray tracing and world skinned-motion vertex buffer handling (deferred raw-buffer setup, layout validation, shader bounds checks, multi-frame buffer retirement, and graceful fallback if render-target allocation fails under low VRAM) to address crashes on level load.
+- Hardened DLSS Ray Reconstruction warm-up and failure handling so creation failures or low-VRAM allocation errors fall back cleanly to UltraRT's built-in denoiser instead of retrying indefinitely or crashing.
+- Reduced ray-tracing shader size, static `TraceRay` call sites, and stack allocations in `PathTrace` and `Viewmodel`, skipped tracing in empty startup scenes like `Intro`, and stopped prewarming portal-image raygens outside portal levels to improve first-launch DXR pipeline compilation (especially on AMD RDNA4 GPUs).
+
 ## 0.3.1
 
 - Fixed Cyber Grind shadows disappearing or glitching out when enemies spawn after a wave settles (refresh the ray-tracing acceleration structure whenever `EndlessGrid` rebuilds its combined arena mesh).
