@@ -124,66 +124,29 @@ static float g_VMNdlPow = 1.0;
 #define ULTRART_SKY_NO_NEE
 #include "UltraRTSky.hlsl"
 
-// As PathTrace's ReflectionHitLight / TraceReflection (docs/reflections.md, section 5), without the water pass.
-// Lighting at a secondary (bounce or reflection) hit: the radiance cache, or with shadows=false and no cached cell only
-// the unshadowed fill lights (no extra shadow ray: the pass is latency-bound).
-float3 SecondaryHitLight(float3 hp, RayPayload h, bool shadows, inout uint rng)
+// Lighting at a secondary hit, the bounce's (reflection false) or the reflection's (as PathTrace's ReflectionHitLight,
+// docs/reflections.md, section 5, without the water pass): the radiance cache where it answers, else one light sample with
+// a shadow ray (shadows), else (no extra shadow ray: the pass is latency-bound) the cache's direct part or the unshadowed
+// fill lights. Bounce hits take any cached cell; reflection hits only with the cache on for reflections (_ReflCache.x) and
+// a footprint of at least a cell, otherwise its indirect part under a fresh direct estimate. Plus the ambient term. One
+// function for both kinds, called from one place: the light sampling and its shadow ray (DirectOne) are inlined once.
+float3 SecondaryHitLight(float3 hp, RayPayload h, bool reflection, float footprint, bool shadows, inout uint rng)
 {
-    float3 cached;
-    if (CacheQueryTotal(hp, h.normal, cached)) return cached;
-    // An if, not ?: (HLSL 2018 evaluates both sides: the shadow ray ran with shadows off too; docs/performance.md).
-    [branch] if (shadows) return DirectOne(hp, h.normal, PayloadLayer(h), rng);
-    return FillLighting(hp, h.normal, PayloadLayer(h)) * _LightScale;
-}
-
-float3 ReflectionHitLight(float3 hp, RayPayload h, float footprint, bool shadows, inout uint rng)
-{
-    float3 total = 0, indirect = 0;
+    float3 total = 0, indirect = 0, light = 0;
     bool cached = false;
-    if (_ReflCache.x > 0.5) cached = CacheLookup(hp, h.normal, total, indirect); // not && (no short-circuit in HLSL 2018)
-    float3 light;
-    if (cached && (_ReflCache.x > 1.5 || footprint >= CacheCellSize(CacheLevel(hp)) * _ReflCache.y))
+    if (!reflection || _ReflCache.x > 0.5) cached = CacheLookup(hp, h.normal, total, indirect); // not && (no short-circuit in HLSL 2018)
+    bool done = cached && (!reflection || _ReflCache.x > 1.5 || footprint >= CacheCellSize(CacheLevel(hp)) * _ReflCache.y);
+    if (done)
         light = total;
     else
     {
+        // An if, not ?: (HLSL 2018 evaluates both sides: the shadow ray ran with shadows off too; docs/performance.md).
         [branch] if (shadows) light = DirectOne(hp, h.normal, PayloadLayer(h), rng);
-        else if (cached) light = total - indirect;
+        else if (cached) light = total - indirect; // reflection hits only: a cached bounce hit is done
         else light = FillLighting(hp, h.normal, PayloadLayer(h)) * _LightScale;
         light += cached ? indirect : 0.0;
     }
     return light + ToLight(_Ambient.rgb) * _BounceAmbient * RelightAmbientScale();
-}
-
-float3 TraceReflection(float3 pos, float3 n, float3 L, bool glossy, float spread, float t, bool shadows, inout uint rng)
-{
-    RayDesc r;
-    r.Origin = pos + n * 0.02;
-    r.Direction = L;
-    r.TMin = 0.0;
-    r.TMax = 1.0e4;
-    RayPayload h;
-    float travelled;
-    TraceScene(RAY_FLAG_CULL_BACK_FACING_TRIANGLES, ULTRART_MASK_SCENE, r, h, travelled);
-    float3 c;
-    if (h.t < 0.0)
-    {
-        c = SkyRadiance(r.Direction);
-    }
-    else
-    {
-        float ht = travelled + h.t;
-        float3 hp = r.Origin + r.Direction * h.t;
-        float footprint = ht * spread + (t + ht) * 0.002;
-        float3 hitLight = ReflectionHitLight(hp, h, footprint, shadows, rng);
-        c = PayloadEmission(h) * _EmissionScale + h.albedo * lerp(1.0, LightToDisplay(hitLight), h.alpha);
-    }
-    c = max(c, 0.0);
-    if (glossy)
-    {
-        float l = dot(c, float3(0.2126, 0.7152, 0.0722));
-        if (l > _ReflMaxRadiance) c *= _ReflMaxRadiance / l;
-    }
-    return c;
 }
 
 // ---------------------------------------------------------------- ray generation
@@ -254,71 +217,93 @@ void RayGen()
     // fills each pixel's missing half from its neighbours and history. a = 0 (light) / -1 (reflection): not traced.
     bool split = _VMCheckerboard != 0 && reflective;
     bool secondaryShadows = _VMCheckerboard == 0;
-    if (split && ((id.x + id.y + _FrameIndex) & 1u) != 0u)
-    {
-        float3 L = _VMStableRefl != 0 ? reflect(viewDir, n) : ReflectionDirection(n, viewDir, mat.roughness, rng);
-        _VMLightOut[id] = 0;
-        _VMDirectOut[id] = 0;
-        _VMReflOut[id] = float4(TraceReflection(pos, n, L, mat.roughness >= 0.03, 2.0 * mat.roughness * mat.roughness, t, secondaryShadows, rng), 1.0);
-        return;
-    }
+    bool reflOnly = split && ((id.x + id.y + _FrameIndex) & 1u) != 0u; // this frame: the reflection ray only
 
     // Direct light: fill lights plus RIS samples, each with one shadow ray.
-    g_VMNdlPow = max(_VMNdlPow, 1.0);
-    float3 fill = FillLighting(pos, n, layer);
-    float3 sh = fill, un = fill;
-    int samples = clamp(_VMDirectSamples, 1, 4);
-    for (int s = 0; s < samples; s++)
+    float3 sh = 0, un = 0;
+    if (!reflOnly)
     {
-        Reservoir r = RisCandidates(pos, n, layer, _RisCandidates, rng);
-        float W = ReservoirW(r) / (float)samples;
-        if (W <= 0.0) continue;
-        un += r.c * W;
-        if (SampleVisible(r, pos, n))
+        g_VMNdlPow = max(_VMNdlPow, 1.0);
+        float3 fill = FillLighting(pos, n, layer);
+        sh = fill; un = fill;
+        int samples = clamp(_VMDirectSamples, 1, 4);
+        for (int s = 0; s < samples; s++)
         {
-            r.c *= g_ShadowTint;
-            sh += r.c * W;
+            Reservoir r = RisCandidates(pos, n, layer, _RisCandidates, rng);
+            float W = ReservoirW(r) / (float)samples;
+            if (W <= 0.0) continue;
+            un += r.c * W;
+            if (SampleVisible(r, pos, n))
+            {
+                r.c *= g_ShadowTint;
+                sh += r.c * W;
+            }
         }
+        sh *= _LightScale; un *= _LightScale;
+        g_VMNdlPow = 1.0; // secondary hits: the world's light model
     }
-    sh *= _LightScale; un *= _LightScale;
-    g_VMNdlPow = 1.0; // secondary hits: the world's light model
 
-    // One cosine bounce, its hit lit from the radiance cache (all further bounces).
+    // Secondary rays, through one trace site: ray 0 the cosine bounce (its hit lit from the radiance cache: all further
+    // bounces), ray 1 the reflection on glossy / metal parts. Every static TraceRay (and DirectOne) is inlined into the
+    // ray generation shader, which is compiled cold on the first level load (docs/performance.md, "One trace site"); the
+    // two rays used to be separate copies. Same order, random numbers and results as those copies.
     float3 indirect = 0;
+    float4 refl = float4(0, 0, 0, split ? -1.0 : 0.0);
+    uint first = reflOnly ? 1u : 0u;
+    uint last = reflOnly || (reflective && !split) ? 2u : 1u;
+    [loop] for (uint ri = first; ri < last; ri++)
     {
+        bool isRefl = ri == 1u;
         RayDesc b;
         b.Origin = pos + n * 0.02;
-        b.Direction = CosineHemisphere(n, Rand(rng), Rand(rng));
         b.TMin = 0.0;
         b.TMax = 1.0e4;
+        [branch] if (isRefl) b.Direction = _VMStableRefl != 0 ? reflect(viewDir, n) : ReflectionDirection(n, viewDir, mat.roughness, rng);
+        else b.Direction = CosineHemisphere(n, Rand(rng), Rand(rng));
         RayPayload h;
         float travelled;
         TraceScene(RAY_FLAG_CULL_BACK_FACING_TRIANGLES, ULTRART_MASK_SCENE, b, h, travelled);
-        if (h.t < 0.0)
-        {
-            indirect = SkyLightRadiance(b.Direction); // SkyMissWeight is 1 without sky samples
-        }
-        else
+        float3 hitLight = 0;
+        [branch] if (h.t >= 0.0)
         {
             float3 hp = b.Origin + b.Direction * h.t;
-            float3 hitLight = SecondaryHitLight(hp, h, secondaryShadows, rng) + ToLight(_Ambient.rgb) * _BounceAmbient * RelightAmbientScale();
-            indirect = ToLight(PayloadEmission(h) * (_EmissionScale * _EmissiveBounceWeight)) + ToLight(h.albedo) * lerp(1.0, hitLight, h.alpha);
+            float ht = travelled + h.t;
+            float footprint = ht * (2.0 * mat.roughness * mat.roughness) + (t + ht) * 0.002; // reflections only
+            hitLight = SecondaryHitLight(hp, h, isRefl, footprint, secondaryShadows, rng);
         }
+        if (isRefl)
+        {
+            // As PathTrace's TraceReflection (display units).
+            float3 c;
+            if (h.t < 0.0) c = SkyRadiance(b.Direction);
+            else c = PayloadEmission(h) * _EmissionScale + h.albedo * lerp(1.0, LightToDisplay(hitLight), h.alpha);
+            c = max(c, 0.0);
+            if (mat.roughness >= 0.03) // glossy
+            {
+                float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+                if (l > _ReflMaxRadiance) c *= _ReflMaxRadiance / l;
+            }
+            refl = float4(c, 1.0);
+        }
+        else if (h.t < 0.0)
+            indirect = SkyLightRadiance(b.Direction); // SkyMissWeight is 1 without sky samples
+        else
+            indirect = ToLight(PayloadEmission(h) * (_EmissionScale * _EmissiveBounceWeight)) + ToLight(h.albedo) * lerp(1.0, hitLight, h.alpha);
     }
 
-    float3 ambient = ToLight(_Ambient.rgb) * _PrimaryAmbient * RelightAmbientScale();
-    float3 lighting = sh + indirect + ambient;
-    lighting = max(lighting, 0.0); // also drops NaN
-
-    float4 refl = float4(0, 0, 0, split ? -1.0 : 0.0);
-    if (reflective && !split)
+    if (reflOnly)
     {
-        float3 L = _VMStableRefl != 0 ? reflect(viewDir, n) : ReflectionDirection(n, viewDir, mat.roughness, rng);
-        refl = float4(TraceReflection(pos, n, L, mat.roughness >= 0.03, 2.0 * mat.roughness * mat.roughness, t, secondaryShadows, rng), 1.0);
+        _VMLightOut[id] = 0;
+        _VMDirectOut[id] = 0;
     }
-
-    _VMLightOut[id] = float4(lighting, 1.0);
-    _VMDirectOut[id] = float4(dot(sh, float3(0.2126, 0.7152, 0.0722)), dot(un, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    else
+    {
+        float3 ambient = ToLight(_Ambient.rgb) * _PrimaryAmbient * RelightAmbientScale();
+        float3 lighting = sh + indirect + ambient;
+        lighting = max(lighting, 0.0); // also drops NaN
+        _VMLightOut[id] = float4(lighting, 1.0);
+        _VMDirectOut[id] = float4(dot(sh, float3(0.2126, 0.7152, 0.0722)), dot(un, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    }
     _VMReflOut[id] = refl;
 }
 

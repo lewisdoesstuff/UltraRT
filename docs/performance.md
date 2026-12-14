@@ -116,7 +116,7 @@ Sites that traced rays (or read textures/buffers) for results that were then thr
 | `UltraRTLights.hlsl`, `LightEvalRaw` | `area ? LightAreaClosest(...) : l0.xyz` | the area-light closest-point math (octahedral decode, normalises) for every light evaluation: every RIS candidate, every fill light |
 | `UltraRTLights.hlsl`, `LightFrom`, reference `DirectLighting` | `!LightUnshadowed(i) && !LightVisible(...)` | shadow rays toward unshadowed lights (reference mode) |
 | `UltraRTLights.hlsl`, `DirectLighting` | `temporal && !RestirReuse(...)` | ReSTIR's reprojection in RIS mode (it returned at once there: `_RestirHistoryValid` is 0) |
-| `PathTrace.raytrace`, end of `RayGen` | `_TransParams.y > 0.5 ? TraceTransparent(...) : c` | the water/glass ray (and its reflection ray where it hits water) in every mode, also where nothing reads it |
+| `PathTrace.raytrace`, end of `RayGen` | `_TransParams.y > 0.5 ? TraceTransparent(...) : c` (since 2026-12-14: `TransparentHit` + unified `TraceReflection` loop) | the water/glass ray (and its reflection ray where it hits water) in every mode, also where nothing reads it |
 | `PathTrace.raytrace`, `ReflectionHitLight` | `_ReflCache.x > 0.5 && CacheLookup(...)` | cache lookup with the cache off |
 | `Proxy.shader`, closest hit | `wantDetail && DetailSample(...)`, `wantMotion ? HitMotion(...) : 0`, `_UseAlbedoAsEmissive ? albedo : _EmissiveTex.Sample(...)` | the detail texture read, the motion buffer reads and the emission texture read at **every** hit (bounce, reflection, cache, volumetric rays), not only where used |
 | `Viewmodel.raytrace` | `shadows ? DirectOne(...) : FillLighting(...)` | the shadow ray the checkerboard mode meant to skip ("no extra shadow ray: the pass is latency-bound") |
@@ -834,6 +834,35 @@ The same-launch skip off / on rows are the clean A/B.
 15-22 KB, with 0-1 gen-0 collections in a 4 s window, so it causes no stall. Not changed.
 
 **The viewmodel on the RayQuery bridge**: not done, see docs/viewmodel.md section 8.
+
+### D3D12 hardening & DXIL reduction (2026-12-14)
+
+Fixes targeting RDNA4 DXR pipeline-compile hangs (Issues #1, #3) and D3D12 `DXGI_ERROR_INVALID_CALL` / level-load crashes (Issue #2, viewmodel report):
+
+1. **RayQuery own command list & TLAS generation (`RayQuery.cpp`, `RayQueryBridge.cs`):** Unity 2022.3 does not expose `IUnityGraphicsD3D12` (v1) state queries, so the original `TransitionAll` emitted no barriers (leaving e.g. volumetrics `_depth` in UAV when read as SRV). `RayQuery.cpp` now records into its own 16-allocator command-list ring submitted via `IUnityGraphicsD3D12v7::ExecuteCommandList` (`FlushCommandBuffers`) with explicit `{expected, after}` state declarations (`NON_PIXEL_SHADER_RESOURCE` for inputs, `UNORDERED_ACCESS` for outputs), waits on per-slot fences for the 64-slot CB/descriptor ring, and tracks a per-build TLAS capture generation invalidated on scene reset (`UltraRT_RQ_InvalidateTlas`). `-ultrart-norq` disables the bridge and falls back to `Volumetrics.raytrace` / `ParticleLight.raytrace`. (The extra `FlushCommandBuffers` overhead needs a `-Perf` A/B when next benchmarking.)
+2. **Startup / empty-scene gating (`Plugin.cs`):** removed unconditional `_imgPrewarmFirst` (`RayGenImg`/`RayGenPTImg` now prewarm only in scenes with portal sides), skip world tracing when the RTAS contains only warm hit-group instances (such as `Intro`), and log the first `DispatchRays` per shader/entry (`DispatchRaysLogged`).
+3. **DXIL size, `TraceRay` sites & stack allocas (`UltraRTPortals.hlsl`, `PathTrace.raytrace`, `UltraRTPathTraceFull.hlsl`, `UltraRTLights.hlsl`, `Viewmodel.raytrace`):** folded the duplicated portal recursion-limit fallback into `TraceScene`'s main loop; unified opaque + transparent `TraceReflection` calls, diffuse + specular `PtLobes` (`PtPath`), and primary `DirectLighting` (`PtLightSamples`) loops; replaced the `uint cIdx[8]` local array in `UltraRTLights.hlsl` with a packed `uint4`; unified `Viewmodel.raytrace`'s bounce/reflection trace loop and secondary light helper. Measured offline with Windows SDK `dxc` (`-T lib_6_3 -HV 2018 -O3`, 0 errors / 0 warnings):
+
+| Shader : entry | Before (DXIL inst / `TraceRay` / allocas) | After |
+|---|---|---|
+| `PathTrace : RayGen` | 19,998 / 25 / 29 (1,728 B) | **16,649 / 16 / 16 (1,024 B)** |
+| `PathTrace : RayGenPT` | 23,998 / 30 / 35 (2,080 B) | **16,861 / 18 / 18 (1,152 B)** |
+| `PathTrace : RayGenImg` | 21,051 / 25 / 29 (1,728 B) | **17,439 / 16 / 16 (1,024 B)** |
+| `PathTrace : RayGenPTImg` | 25,314 / 30 / 35 (2,080 B) | **17,651 / 18 / 18 (1,152 B)** |
+| `PathTrace : RayGenRef` | 27,764 / 33 / 37 (2,240 B) | **22,566 / 22 / 22 (1,408 B)** |
+| `Viewmodel : RayGen` | 12,216 / 9 / 12 (672 B) | **7,001 / 3 / 3 (192 B)** |
+| `DebugView : RayGen` | 548 / 2 / 2 | **503 / 1 / 1** |
+| `CacheUpdate : DebugRayGen` | 721 / 2 / 2 | **677 / 1 / 1** |
+| `VeilTrace : RayGen` | 997 / 4 / 4 | **975 / 3 / 3** |
+| `ParticleLight : RayGen` | 2,617 / 2 / 3 (160 B) | **2,609 / 2 / 2 (128 B)** |
+
+**In-game verification (2026-12-14, RTX 5070 Ti, `alt` 1920×1080, exclusive perf lock, trace scale 0.5):**
+- Visual + burst (`20261214-185338_perf-visual_alt`, `20261214-185338_viewmodel-quick_alt`): 0 errors/warnings; `Intro` skipped tracing cleanly; `RayGenImg`/`RayGenPTImg` compiled only upon entering `8-3`; `Viewmodel` skinned motion acquired cleanly after the 2-frame settle wait (`1-1 start` burst `relight` sigma 1.01, p95 2.08 vs `_vmEnabled=0` sigma 1.07, p95 3.50); `0-1`, `6-2`, `1-1`, `1-4` screenshots visually clean.
+- `-Perf` A/B on `perf-1440p-short` (`20261214-185622_perf-1440p-short_alt` RayQuery own-list vs `20261214-185806_perf-1440p-short_alt` `-ultrart-norq`):
+  - `0-1 metal`: `relight` **4.06 ms** (246 fps) vs 4.76 ms (210 fps); `pathtrace` **4.52 ms** (221 fps) vs 4.77 ms (210 fps).
+  - `6-2 start`: `relight` 5.01 ms (200 fps) vs 4.77 ms (210 fps); `pathtrace` 5.77 ms (173 fps) vs 5.01 ms (200 fps).
+  - `8-3 b`: `off` 11.44 vs 11.03 ms; `relight` 12.18 ms (+0.73 vs off) vs 11.86 ms (+0.82 vs off); `pathtrace` **12.61 ms** (+1.16 vs off, 1% low 60, 0 frames >16.7 ms, RT `total` 4.26 ms) vs 12.89 ms (+1.85 vs off, 1% low 43, 7 frames >16.7 ms, RT `total` 4.98 ms).
+  - RayQuery logged `skipped=0` across all scenarios (`vol=501`, `pl=497` in 0-1), and `-ultrart-norq` cleanly fell back to `.raytrace`.
 
 ## How these were measured (and traps)
 

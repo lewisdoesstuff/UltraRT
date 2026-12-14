@@ -742,7 +742,7 @@ the side's composite from an earlier frame (`Portal.TryStoreTexture`), so a loop
   that point). That image already holds the whole stack, so the loop repeats without end, as the game's fake textures
   do. Bench `plugin._portalFeedback=0` leaves the end black.
 - **Cheaper shading deep in a loop**: surfaces behind more than `plugin._portalCheapHops` (4) hops skip pathtrace's extra
-  light samples (`PtMoreDirect`) and the reflection ray. They are a few hundred small, far pixels.
+  light samples (`PtLightSamples`, formerly `PtMoreDirect`) and the reflection ray. They are a few hundred small, far pixels.
 
 **8-3's Loop Drop** (`Pre-Space/Rooms/9 - Loop Drop/9 Nonstuff/Portal`: 40 x 40 m, enter at y 25 facing down, exit at
 y 65 facing up, `maxRecursions` 3, `supportInfiniteRecursion`): looking up the shaft (`8-3 drop up`, camera at

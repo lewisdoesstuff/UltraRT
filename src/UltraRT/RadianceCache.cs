@@ -232,7 +232,7 @@ namespace UltraRT
             cmd.SetRayTracingFloatParam(u, IdEmissionScale, 1f);
             cmd.SetRayTracingTextureParam(u, IdDebugOut, target);
             cmd.SetRayTracingIntParam(u, IdDebug, (int)view);
-            cmd.DispatchRays(u, "DebugRayGen", (uint)target.width, (uint)target.height, 1);
+            Plugin.DispatchRaysLogged(cmd, u, "DebugRayGen", (uint)target.width, (uint)target.height, 1);
             cmd.SetRayTracingTextureParam(u, IdDebugOut, _dummyTex);
         }
 

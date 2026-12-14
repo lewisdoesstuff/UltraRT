@@ -354,7 +354,7 @@ namespace UltraRT
                 beams, Mathf.Clamp(f.beamParams.x, 1f, 4f));
             var lightParamsVec = new Vector4(f.localLightCount, Mathf.Clamp(s.lightCandidates, 1, 32), Mathf.Max(0f, s.lights), 0.01f);
 
-            bool useRq = s.rayQuery && !f.sceneHasGlass && f.rayQuery != null && f.rayQuery.Ready && f.rayQuery.HasTlas;
+            bool useRq = s.rayQuery && !f.sceneHasGlass && f.rayQuery != null && f.rayQuery.Usable; // once per frame (RayQueryBridge.Usable)
             if (useRq)
             {
                 var em = f.emissive;
@@ -413,7 +413,7 @@ namespace UltraRT
                 cmd.SetRayTracingFloatParam(_rt, IdVolEmissive, Mathf.Max(0f, s.emissive));
                 cmd.SetRayTracingFloatParam(_rt, IdVolClamp, Mathf.Max(0f, s.maxSample));
                 _rt.SetShaderPass(Settings.shadowPass ? "UltraRTShadow" : "UltraRTHit");
-                cmd.DispatchRays(_rt, "VolumeRayGen", (uint)w, (uint)h, 1);
+                Plugin.DispatchRaysLogged(cmd, _rt, "VolumeRayGen", (uint)w, (uint)h, 1);
             }
 
             // 3. temporal accumulation, 4. variance-guided a-trous passes (output only: the history keeps the unfiltered

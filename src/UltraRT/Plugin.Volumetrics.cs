@@ -206,7 +206,7 @@ namespace UltraRT
                 var m = _volumetrics.Medium;
                 string sunText = sun >= 0 ? FormattableString.Invariant($"#{sun} ({sunColor.r:F2}, {sunColor.g:F2}, {sunColor.b:F2})") : "none";
                 Logger.LogInfo(FormattableString.Invariant($"Volumetrics: medium {m.x:F4}/m (fog {_volumetrics.MediumSource}, colour {RenderSettings.fogColor}), tint ({m.y:F2}, {m.z:F2}, {m.w:F2}), ") +
-                               $"sun {sunText}, {_lightCount} lights, game fog {(frame.applyGameFog && _volSettings.gameFog ? "on" : "off")}, {beamCount} beam hulls, rq={(_rayQuery != null ? $"ready={_rayQuery.Ready}/tlas={_rayQuery.HasTlas}/vol={_rayQuery.VolDispatches}" : "off")}");
+                               $"sun {sunText}, {_lightCount} lights, game fog {(frame.applyGameFog && _volSettings.gameFog ? "on" : "off")}, {beamCount} beam hulls, rq={(_rayQuery != null ? $"ready={_rayQuery.Ready}/tlas={_rayQuery.HasTlas}/vol={_rayQuery.VolDispatches}/skipped={_rayQuery.Skipped}" : _noRayQuery ? "off (-ultrart-norq)" : "off")}");
             }
         }
 

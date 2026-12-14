@@ -11,7 +11,7 @@ and in [dlss.md](dlss.md).
 
 | File | Role |
 |---|---|
-| `unity/.../UltraRTPathTraceFull.hlsl` | The paths: `PtPath`, `PtIndirect`, `PtReflection`, `PtMoreDirect` |
+| `unity/.../UltraRTPathTraceFull.hlsl` | The paths: `PtPath`, `PtLobes` (diffuse + specular loops unified since 2026-12-14; formerly `PtIndirect` / `PtReflection`), `PtLightSamples` (formerly `PtMoreDirect`) |
 | `unity/.../PathTrace.raytrace` | `RayGenBody(full)`: the shared primary-hit code; entry points `RayGen` (every other mode) and `RayGenPT` |
 | `unity/.../UltraRTEffects.hlsl`, `EffectProxy.shader` | The effects pass: glowing effects along specular rays |
 | `src/UltraRT/Plugin.PathTrace.cs` | `PathTraceSettings`, flags, the per-frame binds |
@@ -53,9 +53,10 @@ frames (the lead's merge-regress on master 9fd12e3, '0-1 metal'). Three separate
 | **RayGenPT's ray tracing pipeline** | **16-33 s** after a new shader bundle (the driver's shader cache misses), about 0.2 s on a cache hit | compiled by a 1x1 dispatch on the session's first trace in any mode, usually at the main menu (`ptx.prewarm`, `-ultrart-pt-noprewarm`) |
 
 - Since 2026-11-20 PathTrace has two more ray generations, `RayGenImg` / `RayGenPTImg` (frames with lights imaged
-  through portals; [performance.md](performance.md), "2026-11-20 batch"). They are warmed the same way: a 1x1 dispatch
-  on the session's first trace (the mode in use; RayGenPTImg also when pathtrace is wanted) and on the first frame with
-  portal sides, both under `ptx.prewarm`.
+  through portals; [performance.md](performance.md), "2026-11-20 batch"). Since 2026-12-14 they are prewarmed only when
+  a level actually has portal sides (`_portals && _portalLights && PortalSideCount > 0`), and empty scenes whose RTAS
+  holds only the warm hit-group instances (such as `Intro`) skip world tracing so startup doesn't trigger unnecessary
+  DXR pipeline compiles. Each raygen entry also logs its first `DispatchRays` (`DispatchRaysLogged`).
 - The 16-33 s was the pipeline, not NGX: it measured the same with UltraRT's denoiser (`View mode relight -> pathtrace
   ... frame ms 18276.3`, `bench/results/20261115-022925_pt2-i_alt`) and only after a shader change (runs that reused
   the same bundle took 223 ms). Unity compiles each raygen's pipeline on its first dispatch, so relight never paid for
@@ -78,24 +79,25 @@ The ray generation is relight's with two parts swapped (`RayGenBody(full)`; `ful
    normal applies, lava ends the ray, V1's model is invisible to camera rays.
 2. **Direct light at the primary hit**: `DirectLighting` (fill lights, then lights and emissive triangles through RIS,
    one shadow ray; V1's shadow split and the moving-occluder flag as in relight) and one sky sample.
-   - With RR: plain RIS (`lightsRR` 1, `candidatesRR` 16), no reservoirs, `directSamplesRR` samples averaged
-     (`PtMoreDirect`). RR wants samples that are independent from frame to frame; see [dlss.md](dlss.md).
+   - With RR: plain RIS (`lightsRR` 1, `candidatesRR` 16), no reservoirs, `directSamplesRR` samples averaged in a single
+     loop (`PtLightSamples`, formerly `PtMoreDirect`). RR wants samples that are independent from frame to frame; see [dlss.md](dlss.md).
    - With UltraRT's denoiser: whatever F6 selects (RIS by default since 2026-11-15, or the reference; ReSTIR was optional until its removal on 2026-11-19), one sample.
-3. **Diffuse paths** (`PtIndirect`, `paths` per pixel): a cosine direction from the primary hit, then up to `bounces`
-   segments (`PtPath`). At each vertex:
-   - **emission**: zero for emitters the light sampling covers (as relight's bounce), in full after a specular bounce;
-   - **next-event estimation**: `DirectOne` (fill lights + RIS over lights and emissive triangles, lava included, one
-     shadow ray), and with `skyAtVertices` one MIS-weighted sky sample;
-   - **the next direction**: the surface's specular lobe with probability by its weight (the composite's own
-     `SpecularTerms`: metal, mirrors, REFLECTION materials), else cosine. Fullbright surfaces show their albedo and
-     end the path;
-   - **Russian roulette** below a throughput of `roulette`.
-   The **last vertex** reads the radiance cache (`cacheTail`): direct light plus every further bounce, from the cell
-   it lands in. A missing cell falls back to next-event estimation. This is the only place the cache enters a path;
-   relight reads it at the first bounce hit already.
-4. **Specular paths** (`PtReflection`) where relight traces its reflection ray: the same path loop from the reflection
-   hit, so a reflection shows a scene with real shadows and bounce light at any distance. A mirror takes one path
-   (it has one direction), a glossy surface `paths`.
+3. **Diffuse and specular paths** (`PtLobes`, formerly `PtIndirect` + `PtReflection`; unified into one rolled loop over
+   `PtPath` on 2026-12-14 to cut compiled DXIL size and `TraceRay` sites):
+   - **Diffuse paths** (`paths` per pixel): a cosine direction from the primary hit, then up to `bounces` segments (`PtPath`). At each vertex:
+     - **emission**: zero for emitters the light sampling covers (as relight's bounce), in full after a specular bounce;
+     - **next-event estimation**: `DirectOne` (fill lights + RIS over lights and emissive triangles, lava included, one
+       shadow ray), and with `skyAtVertices` one MIS-weighted sky sample;
+     - **the next direction**: the surface's specular lobe with probability by its weight (the composite's own
+       `SpecularTerms`: metal, mirrors, REFLECTION materials), else cosine. Fullbright surfaces show their albedo and
+       end the path;
+     - **Russian roulette** below a throughput of `roulette`.
+     The **last vertex** reads the radiance cache (`cacheTail`): direct light plus every further bounce, from the cell
+     it lands in. A missing cell falls back to next-event estimation. This is the only place the cache enters a path;
+     relight reads it at the first bounce hit already.
+   - **Specular paths** where relight traces its reflection ray: the same path loop from the reflection hit, so a
+     reflection shows a scene with real shadows and bounce light at any distance. A mirror takes one path (it has one
+     direction), a glossy surface `paths`.
 5. **Effects** in front of every specular segment (below).
 6. **Water and glass**: the overlay's mirror reflection as in relight (it has no denoiser, so it stays cache shaded).
 

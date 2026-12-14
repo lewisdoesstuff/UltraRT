@@ -287,6 +287,13 @@ Now (`UltraRT_Dlss_Warm`, `Dlss.cpp`; `DlssRR.WarmInit` / `EnsureFeatureAsync`; 
 - The longest first-use freeze was not NGX at all: the `pathtrace` mode's ray tracing pipeline (RayGenPT) compiles on
   its first dispatch, 16-32 s after a new shader bundle. It is now compiled on the session's first trace
   ([path-tracing.md](path-tracing.md), "Warm-up").
+- **Failure hardening (2026-12-14):** feature creation failures are bounded (`UltraRT_Dlss_FeatureFailed`: 2 consecutive
+  failures for a size/preset/quality combination stop retrying that configuration; 6 total disable RR for the session)
+  and fall back cleanly to UltraRT's denoiser. `WarmWorker` checks `Close`/`Signal` results and waits up to 60 s (10 s +
+  50 s) before leaking still-in-flight warm-up objects and disabling RR instead of freeing live GPU resources; `EvalOwnList`
+  and `EnsureOwnList` check `Reset`/`Close` HRESULTs; `ReleaseFeature` resets feature dimensions and state `2 -> 1` even
+  on a fence wait timeout; and `DlssRR.EnsureTargets` checks `RenderTexture.Create()` / `IsCreated()` and non-zero native
+  pointers, disabling RR for the session if target allocation fails (e.g. under 4 GB VRAM pressure).
 
 Trap: Windows' Smart App Control blocked one build of `UltraRT.Native.dll` (`LoadLibrary` error 4551, CodeIntegrity
 event 3077 "did not meet the Enterprise signing level requirements"), and every rebuild of that same source; the

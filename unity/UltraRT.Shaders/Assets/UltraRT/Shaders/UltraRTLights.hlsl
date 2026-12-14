@@ -920,6 +920,13 @@ void SampleLightTable(float u, out uint light, out float pdf)
     pdf = asfloat(keep ? e.z : e.w);
 }
 
+// Entry j (0-7) of a light grid cell's packed list: 16 bits each, low half first (0xFFFF = empty).
+uint LightGridEntry(uint4 packed, uint j)
+{
+    uint w = j < 4u ? (j < 2u ? packed.x : packed.y) : (j < 6u ? packed.z : packed.w);
+    return (j & 1u) != 0u ? w >> 16 : w & 0xFFFFu;
+}
+
 // RIS: `count` candidates from the source pdf, resampled by the unshadowed contribution. A candidate is an emitter
 // sample with probability _EmissiveParams.x (alias table over the emissive triangles, then a uniform point on the
 // triangle: pdf in area measure), otherwise a light from the light alias table (pdf over light indices). The domain is
@@ -932,20 +939,17 @@ Reservoir RisCandidatesFar(float3 p, float3 n, uint layer, int count, int farCou
     if (_RisLightCount <= 0) share = _EmissiveCount > 0 ? 1.0 : 0.0;
     if (_RisLightCount <= 0 && share <= 0.0) return r;
 
-    // World-space light grid (ReGIR-lite, Wave 3): one 16-byte load gets up to 8 local lights for p's 4 m cell.
-    uint cIdx[8];
+    // World-space light grid (ReGIR-lite, Wave 3): one 16-byte load gets up to 8 local lights for p's 4 m cell, kept
+    // packed (LightGridEntry): a dynamically indexed local array is a stack alloca in DXIL, one per inlined copy.
+    uint4 cPacked = 0xFFFFFFFFu;
     uint cCount = 0u;
     [branch] if (_LightGridOn > 0.5 && _RisLightCount > 0)
     {
         int cell = LightGridCell(p);
         if (cell >= 0)
         {
-            uint4 packed = _LightGrid[(uint)cell];
-            cIdx[0] = packed.x & 0xFFFFu; cIdx[1] = packed.x >> 16;
-            cIdx[2] = packed.y & 0xFFFFu; cIdx[3] = packed.y >> 16;
-            cIdx[4] = packed.z & 0xFFFFu; cIdx[5] = packed.z >> 16;
-            cIdx[6] = packed.w & 0xFFFFu; cIdx[7] = packed.w >> 16;
-            [unroll] for (uint j = 0u; j < 8u; j++) { if (cIdx[j] != 0xFFFFu) cCount++; }
+            cPacked = _LightGrid[(uint)cell];
+            [unroll] for (uint j = 0u; j < 8u; j++) { if (LightGridEntry(cPacked, j) != 0xFFFFu) cCount++; }
         }
     }
     float invCell = cCount > 0u ? (1.0 / (float)cCount) : 0.0;
@@ -978,7 +982,7 @@ Reservoir RisCandidatesFar(float3 p, float3 n, uint layer, int count, int farCou
                 if (ul < 0.5)
                 {
                     uint slot = min((uint)(ul * 2.0 * (float)cCount), cCount - 1u);
-                    li = cIdx[slot];
+                    li = LightGridEntry(cPacked, slot);
                     float pGlobal = _LightGlobalPdf[li];
                     pdf = 0.5 * invCell + 0.5 * pGlobal;
                 }
@@ -987,7 +991,7 @@ Reservoir RisCandidatesFar(float3 p, float3 n, uint layer, int count, int farCou
                     float pGlobal;
                     SampleLightTable(saturate((ul - 0.5) * 2.0), li, pGlobal);
                     bool inCell = false;
-                    [unroll] for (uint j = 0u; j < 8u; j++) { if (cIdx[j] == li) inCell = true; }
+                    [unroll] for (uint j = 0u; j < 8u; j++) { if (LightGridEntry(cPacked, j) == li) inCell = true; }
                     pdf = 0.5 * pGlobal + (inCell ? 0.5 * invCell : 0.0);
                 }
             }

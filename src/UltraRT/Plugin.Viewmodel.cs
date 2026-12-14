@@ -94,17 +94,35 @@ namespace UltraRT
         /// _VMPrevVerts), so the G-buffer's motion vectors carry bone animation.</summary>
         private sealed class VmSkin
         {
-            public GraphicsBuffer prev, cur; // cur: this frame's skinned buffer (Unity's; disposed next frame)
+            public GraphicsBuffer prev, cur; // cur: this frame's skinned buffer (Unity's handle; retired, VmRetire)
             public int bytes, stride, posOffset, vertexCount;
+            public Mesh mesh;                // the sharedMesh the layout above belongs to
             public uint copiedFrame;         // _vmFrame of the last copy into prev (0 = never)
+            public int settleFrame;          // Time.frameCount from which GetVertexBuffer may be called (see ViewmodelSkin)
+            public int drawnFrame = -1;      // Time.frameCount this renderer was last drawn
             public bool logged;
         }
         private readonly Dictionary<SkinnedMeshRenderer, VmSkin> _vmSkins = new Dictionary<SkinnedMeshRenderer, VmSkin>();
-        private readonly List<GraphicsBuffer> _vmDisposeNext = new List<GraphicsBuffer>();
+        /// <summary>Graphics buffers the pass no longer uses but a frame still in flight may: Unity's handles from
+        /// GetVertexBuffer and replaced "previous" copies. Unity's threaded D3D12 renderer keeps 2-3 frames in flight, so they
+        /// are disposed <see cref="VmRetireFrames"/> frames later (all at once only on shutdown, after the command buffer is
+        /// gone).</summary>
+        private readonly List<KeyValuePair<GraphicsBuffer, int>> _vmRetired = new List<KeyValuePair<GraphicsBuffer, int>>();
+        private const int VmRetireFrames = 4;
+        /// <summary>Frames a skinned renderer is drawn (and, after the Raw flag is added, skinned by Unity) before its vertex
+        /// buffer is borrowed: GetVertexBuffer + Raw on the frame a renderer appeared crashed D3D12 on level loads.</summary>
+        private const int VmSkinSettleFrames = 2;
         private GraphicsBuffer _vmDummyVerts;
         private int _vmKCopyVerts = -1;
         private int _vmSkinLogs;
-        private static readonly int VmPrevVertsId = Shader.PropertyToID("_VMPrevVerts"), VmPrevSkinId = Shader.PropertyToID("_VMPrevSkin");
+        private static readonly int VmPrevVertsId = Shader.PropertyToID("_VMPrevVerts"), VmPrevSkinId = Shader.PropertyToID("_VMPrevSkin"),
+            VmPrevSkinLimitId = Shader.PropertyToID("_VMPrevSkinLimit");
+        /// <summary>Bumped by ViewmodelReset: async readbacks issued before it belong to the old scene and are dropped.</summary>
+        private int _vmGeneration;
+        // Targets that failed to allocate (VRAM pressure): the pass is skipped until the retry time; logged once.
+        private float _vmTargetsRetryAt;
+        private bool _vmTargetsFailLogged, _vmSizeMismatchLogged;
+        private int _vmOffFrame = -1; // first frame the pass was switched off (its targets are released a while later)
         private MaterialPropertyBlock _vmMpb;
         private int _vmDrawKey, _vmDrawLogs;
         private static readonly int[] VmCustomIds = { Shader.PropertyToID("_CustomColor1"), Shader.PropertyToID("_CustomColor2"), Shader.PropertyToID("_CustomColor3") };
@@ -202,6 +220,14 @@ namespace UltraRT
         /// <summary>Scene change / shader reload: materials and renderers belong to the old scene or bundle.</summary>
         private void ViewmodelReset()
         {
+            // Nothing recorded for the old scene runs again: the command buffer is emptied and detached first (the next
+            // HUD camera pre-render attaches it again), and readbacks still on their way are dropped (generation).
+            _vmCmd?.Clear();
+            if (_vmCam != null && _vmCmd != null) _vmCam.RemoveCommandBuffer(CameraEvent.AfterForwardOpaque, _vmCmd);
+            _vmCam = null;
+            _vmTraceFrame = -1;
+            _vmGeneration++;
+            _vmGpuBoundsValid = false;
             foreach (var m in _vmMaterials.Values) if (m != null) Destroy(m);
             _vmMaterials.Clear();
             _vmMatTable.Clear();
@@ -238,7 +264,22 @@ namespace UltraRT
                                $"target {(cam.targetTexture != null ? cam.targetTexture.name : "buffers")}, {cam.pixelWidth}x{cam.pixelHeight}, rendering path {cam.actualRenderingPath}");
             }
             _vmCmd.Clear();
+            VmFlushRetired(false);
+            // Switched off (setting, Ctrl+F7, a failure): free the targets and skinned copies after a while. The command
+            // buffer has been empty since, so no frame in flight still uses them.
+            if (!_vmEnabled || _vmRt == null)
+            {
+                if (_vmOffFrame < 0) _vmOffFrame = Time.frameCount;
+                else if (Time.frameCount - _vmOffFrame >= 120 && (_vmGB0 != null || _vmSkins.Count > 0))
+                {
+                    ReleaseViewmodelTargets();
+                    ReleaseViewmodelSkins();
+                    Logger.LogInfo("Viewmodel RT off: targets released");
+                }
+            }
+            else _vmOffFrame = -1;
             if (!ViewmodelWanted()) { _vmHistValid = false; return; }
+            if (Time.realtimeSinceStartup < _vmTargetsRetryAt) { _vmHistValid = false; return; } // targets failed to allocate
             long tvm = Perf.Now;
             try { RecordViewmodel(cam, pp); Perf.Add(Perf.Sec.Viewmodel, tvm); }
             catch (Exception e)
@@ -264,10 +305,10 @@ namespace UltraRT
                 int layer = r.gameObject.layer;
                 if (((hud.cullingMask >> layer) & 1) == 0 || ((mainMask >> layer) & 1) != 0) continue; // drawn by the HUD camera only
                 _vmRenderers.Add(r);
-                // Skinned motion: the skinned vertex buffer must be bindable as a raw buffer (it is copied every frame).
-                if (_vmSkinnedMotion && r is SkinnedMeshRenderer smr && (smr.vertexBufferTarget & GraphicsBuffer.Target.Raw) == 0)
-                    smr.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
+                // Skinned motion's Raw vertex-buffer flag is added in ViewmodelSkin, only to renderers that are drawn: not
+                // here, to inactive weapons too.
             }
+            PruneViewmodelSkins();
             if (_vmLogs < 3)
             {
                 _vmLogs++;
@@ -454,43 +495,112 @@ namespace UltraRT
 
         // ---------------------------------------------------------------- targets
 
-        private static void VmTex(ref RenderTexture rt, int w, int h, RenderTextureFormat f, string name, bool uav)
+        /// <summary>Makes <paramref name="rt"/> a created texture of this size and format (a lost one is created again).
+        /// False if the driver refused it (VRAM pressure); <paramref name="created"/> is set when its contents are new.</summary>
+        private static bool VmTex(ref RenderTexture rt, int w, int h, RenderTextureFormat f, string name, bool uav, int depthBits, ref bool created)
         {
-            if (rt != null && rt.width == w && rt.height == h && rt.format == f) return;
-            if (rt != null) rt.Release();
-            rt = new RenderTexture(w, h, 0, f, RenderTextureReadWrite.Linear) { enableRandomWrite = uav, filterMode = FilterMode.Point, name = name };
-            rt.Create();
+            if (rt != null && (rt.width != w || rt.height != h || rt.format != f))
+            {
+                rt.Release();
+                Destroy(rt);
+                rt = null;
+            }
+            if (rt == null)
+                rt = depthBits > 0
+                    ? new RenderTexture(w, h, depthBits, f) { name = name }
+                    : new RenderTexture(w, h, 0, f, RenderTextureReadWrite.Linear) { enableRandomWrite = uav, filterMode = FilterMode.Point, name = name };
+            else if (rt.IsCreated()) return true;
+            created = true;
+            return rt.Create() && rt.IsCreated();
         }
 
-        private void EnsureViewmodelTargets(RenderTexture gameDepth)
+        /// <summary>False (with every target released) if one could not be created: the pass is skipped, retried 10 s later.</summary>
+        private bool EnsureViewmodelTargets(RenderTexture gameDepth)
         {
-            int w = gameDepth.width, h = gameDepth.height;
-            bool resized = _vmGB0 == null || _vmGB0.width != w || _vmGB0.height != h;
-            VmTex(ref _vmGB0, w, h, RenderTextureFormat.ARGB32, "UltraRT VM albedo", false);
-            VmTex(ref _vmGB1, w, h, RenderTextureFormat.ARGBHalf, "UltraRT VM normal", false);
-            VmTex(ref _vmGB2, w, h, RenderTextureFormat.ARGBHalf, "UltraRT VM position", false);
-            VmTex(ref _vmGB3, w, h, RenderTextureFormat.RGB111110Float, "UltraRT VM emission", false);
-            VmTex(ref _vmGB4, w, h, RenderTextureFormat.ARGBHalf, "UltraRT VM motion", false);
-            if (_vmDepth == null || _vmDepth.width != w || _vmDepth.height != h)
-            {
-                if (_vmDepth != null) _vmDepth.Release();
-                _vmDepth = new RenderTexture(w, h, 24, RenderTextureFormat.Depth) { name = "UltraRT VM depth" };
-                _vmDepth.Create();
-            }
-            int hw = (w + 1) / 2, hh = (h + 1) / 2;
-            VmTex(ref _vmRawLight, hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM light", true);
-            VmTex(ref _vmRawDirect, hw, hh, RenderTextureFormat.RGHalf, "UltraRT VM direct", true);
-            VmTex(ref _vmRawRefl, hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM reflection", true);
-            VmTex(ref _vmRawGeo, hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM geo", true);
+            int w = gameDepth.width, h = gameDepth.height, hw = (w + 1) / 2, hh = (h + 1) / 2;
+            bool created = false, ok = true;
+            // Not &=: each call must run only while the earlier ones succeeded (no half-allocated set left behind).
+            ok = ok && VmTex(ref _vmGB0, w, h, RenderTextureFormat.ARGB32, "UltraRT VM albedo", false, 0, ref created);
+            ok = ok && VmTex(ref _vmGB1, w, h, RenderTextureFormat.ARGBHalf, "UltraRT VM normal", false, 0, ref created);
+            ok = ok && VmTex(ref _vmGB2, w, h, RenderTextureFormat.ARGBHalf, "UltraRT VM position", false, 0, ref created);
+            ok = ok && VmTex(ref _vmGB3, w, h, RenderTextureFormat.RGB111110Float, "UltraRT VM emission", false, 0, ref created);
+            ok = ok && VmTex(ref _vmGB4, w, h, RenderTextureFormat.ARGBHalf, "UltraRT VM motion", false, 0, ref created);
+            ok = ok && VmTex(ref _vmDepth, w, h, RenderTextureFormat.Depth, "UltraRT VM depth", false, 24, ref created);
+            ok = ok && VmTex(ref _vmRawLight, hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM light", true, 0, ref created);
+            ok = ok && VmTex(ref _vmRawDirect, hw, hh, RenderTextureFormat.RGHalf, "UltraRT VM direct", true, 0, ref created);
+            ok = ok && VmTex(ref _vmRawRefl, hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM reflection", true, 0, ref created);
+            ok = ok && VmTex(ref _vmRawGeo, hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM geo", true, 0, ref created);
             for (int i = 0; i < 2; i++)
             {
-                VmTex(ref _vmHLight[i], hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM light history", true);
-                VmTex(ref _vmHDirect[i], hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM direct history", true);
-                VmTex(ref _vmHRefl[i], hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM reflection history", true);
-                VmTex(ref _vmHGeo[i], hw, hh, RenderTextureFormat.RGHalf, "UltraRT VM geo history", true);
+                ok = ok && VmTex(ref _vmHLight[i], hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM light history", true, 0, ref created);
+                ok = ok && VmTex(ref _vmHDirect[i], hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM direct history", true, 0, ref created);
+                ok = ok && VmTex(ref _vmHRefl[i], hw, hh, RenderTextureFormat.ARGBHalf, "UltraRT VM reflection history", true, 0, ref created);
+                ok = ok && VmTex(ref _vmHGeo[i], hw, hh, RenderTextureFormat.RGHalf, "UltraRT VM geo history", true, 0, ref created);
             }
-            if (resized) { _vmNeedsClear = true; _vmHistValid = false; }
+            if (!ok)
+            {
+                ReleaseViewmodelTargets();
+                _vmTargetsRetryAt = Time.realtimeSinceStartup + 10f;
+                if (!_vmTargetsFailLogged)
+                {
+                    _vmTargetsFailLogged = true;
+                    Logger.LogError($"Viewmodel RT: could not create its render targets ({w}x{h}, out of video memory?): the gun is not ray traced; retrying every 10 s");
+                }
+                return false;
+            }
+            if (_vmTargetsFailLogged && _vmTargetsRetryAt > 0f) { _vmTargetsRetryAt = 0f; Logger.LogInfo("Viewmodel RT: render targets created"); }
+            // New contents: the G-buffer stamps and the history are garbage.
+            if (created) { _vmNeedsClear = true; _vmHistValid = false; }
             _vmMrt[0] = _vmGB0; _vmMrt[1] = _vmGB1; _vmMrt[2] = _vmGB2; _vmMrt[3] = _vmGB3; _vmMrt[4] = _vmGB4;
+            return true;
+        }
+
+        /// <summary>Releases (and destroys) every viewmodel render target: switched off, failed allocation, shutdown. Only
+        /// once the command buffer no longer records them (it is cleared every frame the pass doesn't run).</summary>
+        private void ReleaseViewmodelTargets()
+        {
+            void Free(ref RenderTexture rt)
+            {
+                if (rt == null) return;
+                rt.Release();
+                Destroy(rt);
+                rt = null;
+            }
+            Free(ref _vmGB0); Free(ref _vmGB1); Free(ref _vmGB2); Free(ref _vmGB3); Free(ref _vmGB4); Free(ref _vmDepth);
+            Free(ref _vmRawLight); Free(ref _vmRawDirect); Free(ref _vmRawRefl); Free(ref _vmRawGeo);
+            for (int i = 0; i < 2; i++) { Free(ref _vmHLight[i]); Free(ref _vmHDirect[i]); Free(ref _vmHRefl[i]); Free(ref _vmHGeo[i]); }
+            for (int i = 0; i < _vmMrt.Length; i++) _vmMrt[i] = default;
+            _vmNeedsClear = true;
+            _vmHistValid = false;
+            _vmGpuBoundsValid = false;
+        }
+
+        /// <summary>Plugin shutdown (call from OnDestroy): detach and release the command buffer first, then every buffer
+        /// and target, retired ones included.</summary>
+        private void ViewmodelShutdown()
+        {
+            if (_vmCmd != null)
+            {
+                _vmCmd.Clear();
+                if (_vmCam != null) _vmCam.RemoveCommandBuffer(CameraEvent.AfterForwardOpaque, _vmCmd);
+                _vmCmd.Release();
+                _vmCmd = null;
+            }
+            _vmCam = null;
+            _vmTraceFrame = -1;
+            _vmGeneration++;
+            ReleaseViewmodelSkins();
+            VmFlushRetired(true);
+            ReleaseViewmodelTargets();
+            _vmDummyVerts?.Dispose(); _vmDummyVerts = null;
+            _vmMatBuffer?.Release(); _vmMatBuffer = null;
+            _vmBoundsBuf?.Release(); _vmBoundsBuf = null;
+            _vmStatsBuf?.Release(); _vmStatsBuf = null;
+            _vmDummyExposure?.Release(); _vmDummyExposure = null;
+            foreach (var m in _vmMaterials.Values) if (m != null) Destroy(m);
+            _vmMaterials.Clear();
+            _vmMatTable.Clear();
+            _vmMatDirty = true;
         }
 
         // ---------------------------------------------------------------- the pass
@@ -499,7 +609,19 @@ namespace UltraRT
         {
             var color = pp.mainTex;
             var depth = pp.depthBuffer;
-            if (color == null || depth == null) return;
+            if (color == null || depth == null || !color.IsCreated() || !depth.IsCreated()) { _vmHistValid = false; return; }
+            // The targets are sized by the depth buffer and the composite's scissor by them: a colour target of another
+            // size (never seen) would get pixels from the wrong place.
+            if (color.width != depth.width || color.height != depth.height)
+            {
+                if (!_vmSizeMismatchLogged)
+                {
+                    _vmSizeMismatchLogged = true;
+                    Logger.LogWarning($"Viewmodel RT: colour {color.width}x{color.height} and depth {depth.width}x{depth.height} differ: skipped");
+                }
+                _vmHistValid = false;
+                return;
+            }
             if (Time.realtimeSinceStartup >= _vmNextRefresh)
             {
                 _vmNextRefresh = Time.realtimeSinceStartup + 1f; // weapons are switched on and off, rarely created
@@ -515,7 +637,7 @@ namespace UltraRT
                 Logger.LogInfo("Viewmodel draws: " + string.Join(", ", _vmDraws.Select(d => $"{d.r.name}[{d.sub}] '{d.src.name}'{(d.custom ? " custom colours" : "")} {_proxies?.ClassifyMaterial(d.src)}")));
             }
             if (_vmDraws.Count == 0) { _vmHistValid = false; return; }
-            EnsureViewmodelTargets(depth);
+            if (!EnsureViewmodelTargets(depth)) { _vmHistValid = false; return; } // nothing recorded yet
             UploadViewmodelMaterials();
             int w = depth.width, h = depth.height, hw = (w + 1) / 2, hh = (h + 1) / 2;
             var rect = ViewmodelRect(hud, w, h);
@@ -560,6 +682,8 @@ namespace UltraRT
                     skin = d.r is SkinnedMeshRenderer smr ? ViewmodelSkin(smr) : null;
                     skinPrev = skin != null && skin.prev != null && _vmHistValid && hadPrev && skin.copiedFrame == _vmFrame - 1u;
                     cmd.SetGlobalBuffer(VmPrevVertsId, skinPrev ? skin.prev : ViewmodelDummyVerts());
+                    // The shader's bounds for the loads (ViewmodelGBuffer.shader): vertices and bytes of the copy.
+                    cmd.SetGlobalVector(VmPrevSkinLimitId, skinPrev ? new Vector4(skin.vertexCount, skin.bytes, 0f, 0f) : Vector4.zero);
                 }
                 cmd.SetGlobalVector(VmPrevSkinId, skinPrev ? new Vector4(1f, skin.stride, d.baseVertex, skin.posOffset) : Vector4.zero);
                 if (d.custom)
@@ -625,7 +749,7 @@ namespace UltraRT
             cmd.SetRayTracingVectorParam(rt, "_ReflParams", _reflSettings.ShaderParams);
             cmd.SetRayTracingFloatParam(rt, "_ReflMaxRadiance", Mathf.Max(0.01f, _reflSettings.maxRadiance));
             cmd.SetRayTracingVectorParam(rt, "_ReflCache", _reflSettings.CacheParams);
-            cmd.DispatchRays(rt, "RayGen", _vmRayTest == 1 ? 1u : (uint)hrw, _vmRayTest == 1 ? 1u : (uint)hrh, 1);
+            DispatchRaysLogged(cmd, rt, "RayGen", _vmRayTest == 1 ? 1u : (uint)hrw, _vmRayTest == 1 ? 1u : (uint)hrh, 1);
             _gpu?.End(cmd, SlotVmRays);
             _gpu?.Begin(cmd, SlotVmFilter);
 
@@ -700,9 +824,10 @@ namespace UltraRT
             cmd.DispatchCompute(cs, _vmKBounds, gx, gy, 1);
             uint issued = _vmFrame;
             var dispatched = new RectInt(hx, hy, hrw, hrh);
+            int generation = _vmGeneration;
             cmd.RequestAsyncReadback(_vmBoundsBuf, r =>
             {
-                if (r.hasError || issued < _vmGpuBoundsFrame) return;
+                if (r.hasError || generation != _vmGeneration || issued < _vmGpuBoundsFrame) return; // generation: issued before a scene reset
                 var b = r.GetData<uint>();
                 _vmGpuBoundsFrame = issued;
                 _vmGpuDispatch = dispatched;
@@ -773,10 +898,48 @@ namespace UltraRT
 
         private void BeginViewmodelSkins()
         {
-            // Unity's buffer wrappers from last frame: their command buffer has run by now.
-            foreach (var b in _vmDisposeNext) b?.Dispose();
-            _vmDisposeNext.Clear();
+            // Last frame's borrowed handles were retired when they were taken (VmRetire): dropped here, disposed later.
+            VmFlushRetired(false);
             foreach (var s in _vmSkins.Values) s.cur = null;
+        }
+
+        /// <summary>A buffer the pass is done with, disposed <see cref="VmRetireFrames"/> frames from now (frames in flight).</summary>
+        private void VmRetire(GraphicsBuffer b)
+        {
+            if (b != null) _vmRetired.Add(new KeyValuePair<GraphicsBuffer, int>(b, Time.frameCount));
+        }
+
+        /// <summary>Disposes the retired buffers old enough (all of them with <paramref name="all"/>: shutdown, after the
+        /// command buffer is gone).</summary>
+        private void VmFlushRetired(bool all)
+        {
+            int now = Time.frameCount, keep = 0;
+            for (int i = 0; i < _vmRetired.Count; i++)
+            {
+                var e = _vmRetired[i];
+                // A frame count that went backwards (never seen) disposes too, rather than holding the buffer forever.
+                int age = now - e.Value;
+                if (all || age >= VmRetireFrames || age < 0)
+                {
+                    try { e.Key.Dispose(); }
+                    catch (Exception ex) { if (_vmSkinLogs++ < 5) Logger.LogWarning($"Viewmodel skinned motion: dispose: {ex.Message}"); }
+                }
+                else _vmRetired[keep++] = e;
+            }
+            _vmRetired.RemoveRange(keep, _vmRetired.Count - keep);
+        }
+
+        /// <summary>Drops the entries of destroyed renderers (weapons destroyed with their scene objects).</summary>
+        private void PruneViewmodelSkins()
+        {
+            List<SkinnedMeshRenderer> dead = null;
+            foreach (var kv in _vmSkins) if (kv.Key == null) (dead ??= new List<SkinnedMeshRenderer>()).Add(kv.Key);
+            if (dead == null) return;
+            foreach (var k in dead)
+            {
+                VmRetire(_vmSkins[k].prev);
+                _vmSkins.Remove(k);
+            }
         }
 
         private GraphicsBuffer ViewmodelDummyVerts()
@@ -789,34 +952,77 @@ namespace UltraRT
         /// motion only) when skinned motion is off or Unity has no raw buffer for it.</summary>
         private VmSkin ViewmodelSkin(SkinnedMeshRenderer smr)
         {
-            if (!_vmSkinnedMotion || _vmKCopyVerts < 0 || smr.sharedMesh == null) return null;
-            if (!_vmSkins.TryGetValue(smr, out var s)) _vmSkins[smr] = s = new VmSkin();
+            if (!_vmSkinnedMotion || _vmKCopyVerts < 0) return null;
+            var mesh = smr.sharedMesh;
+            if (mesh == null) return null;
+            int n = mesh.vertexCount, frame = Time.frameCount;
+            if (n <= 0) return null;
+            if (!_vmSkins.TryGetValue(smr, out var s)) _vmSkins[smr] = s = new VmSkin { settleFrame = frame + VmSkinSettleFrames };
             if (s.cur != null) return s;
-            if ((smr.vertexBufferTarget & GraphicsBuffer.Target.Raw) == 0) smr.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
+            // Not drawn on the previous frame (weapon switched in, level start): Unity may (re)create its skinned buffer on
+            // this one. Let it settle before borrowing the buffer.
+            if (s.drawnFrame != frame && s.drawnFrame != frame - 1) s.settleFrame = Math.Max(s.settleFrame, frame + VmSkinSettleFrames);
+            s.drawnFrame = frame;
+            // Another mesh (or the same one resized): Unity builds a new skinned buffer, and last frame's copy is another
+            // layout. Its history ends here; wait for the new buffer too.
+            if (!ReferenceEquals(s.mesh, mesh) || s.vertexCount != n)
+            {
+                s.mesh = mesh;
+                s.vertexCount = n;
+                s.copiedFrame = 0;
+                s.settleFrame = Math.Max(s.settleFrame, frame + VmSkinSettleFrames);
+            }
+            // The skinned vertex buffer must be bindable as a raw buffer (it is copied every frame). The flag takes effect
+            // when Unity next creates the buffer, after its next skinning update: binding the buffer before that, or borrowing
+            // it on the frame the flag was set, crashed D3D12 on the first frame of a new level.
+            if ((smr.vertexBufferTarget & GraphicsBuffer.Target.Raw) == 0)
+            {
+                smr.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
+                s.settleFrame = Math.Max(s.settleFrame, frame + VmSkinSettleFrames);
+            }
+            if (frame < s.settleFrame) { s.copiedFrame = 0; return null; }
             GraphicsBuffer cur;
             try { cur = smr.GetVertexBuffer(); }
             catch (Exception e) { cur = null; if (_vmSkinLogs++ < 5) Logger.LogWarning($"Viewmodel skinned motion: {smr.name}: {e.Message}"); }
             if (cur == null) { s.copiedFrame = 0; return null; }
-            _vmDisposeNext.Add(cur);
-            // The raw flag takes effect when Unity next (re)creates the buffer: until then it can't be bound as a raw
-            // buffer (doing so crashed D3D12 on the first frame of a new level).
-            if ((cur.target & GraphicsBuffer.Target.Raw) == 0) { s.copiedFrame = 0; return null; }
-            var mesh = smr.sharedMesh;
-            int bytes = cur.count * cur.stride, n = mesh.vertexCount;
-            if (n <= 0 || bytes % n != 0 || bytes / n < 12 || (bytes & 3) != 0)
+            VmRetire(cur); // Unity's handle: disposed once the frames that bind it have run
+            bool valid;
+            try { valid = cur.IsValid(); } catch (Exception) { valid = false; }
+            if (!valid || (cur.target & GraphicsBuffer.Target.Raw) == 0)
             {
-                if (!s.logged) { s.logged = true; Logger.LogWarning($"Viewmodel skinned motion: {smr.name}: buffer {cur.count}x{cur.stride} for {n} vertices, not used"); }
+                // Not (yet) a raw buffer: Unity hasn't recreated it with the flag. Try again a little later.
+                s.copiedFrame = 0;
+                s.settleFrame = frame + VmSkinSettleFrames;
+                return null;
+            }
+            long bytesL = (long)cur.count * cur.stride;
+            int bytes = bytesL > 0 && bytesL <= int.MaxValue ? (int)bytesL : 0;
+            int stride = bytes > 0 && bytes % n == 0 ? bytes / n : 0;
+            // Positions: three floats in stream 0 (the skinned buffer's layout), inside a vertex and 4-byte aligned.
+            int posOffset = -1;
+            if (mesh.HasVertexAttribute(VertexAttribute.Position) && mesh.GetVertexAttributeStream(VertexAttribute.Position) == 0 &&
+                mesh.GetVertexAttributeFormat(VertexAttribute.Position) == VertexAttributeFormat.Float32 &&
+                mesh.GetVertexAttributeDimension(VertexAttribute.Position) >= 3)
+                posOffset = mesh.GetVertexAttributeOffset(VertexAttribute.Position);
+            if (bytes <= 0 || (bytes & 3) != 0 || stride < 12 || (stride & 3) != 0 || posOffset < 0 || (posOffset & 3) != 0 || posOffset + 12 > stride)
+            {
+                if (!s.logged)
+                {
+                    s.logged = true;
+                    Logger.LogWarning($"Viewmodel skinned motion: {smr.name}: buffer {cur.count}x{cur.stride} for {n} vertices, position at {posOffset} " +
+                                      $"({(mesh.HasVertexAttribute(VertexAttribute.Position) ? mesh.GetVertexAttributeFormat(VertexAttribute.Position) + "x" + mesh.GetVertexAttributeDimension(VertexAttribute.Position) : "none")}), not used");
+                }
                 s.copiedFrame = 0;
                 return null;
             }
-            int posOffset = mesh.GetVertexAttributeStream(VertexAttribute.Position) == 0 ? mesh.GetVertexAttributeOffset(VertexAttribute.Position) : 0;
             if (s.prev == null || s.bytes != bytes)
             {
-                s.prev?.Release();
+                VmRetire(s.prev); // the last frames' draws may still read it
                 s.prev = new GraphicsBuffer(GraphicsBuffer.Target.Raw, bytes / 4, 4) { name = "UltraRT VM prev skin " + smr.name };
                 s.copiedFrame = 0;
             }
-            s.cur = cur; s.bytes = bytes; s.stride = bytes / n; s.posOffset = posOffset; s.vertexCount = n;
+            if (s.stride != stride || s.posOffset != posOffset) s.copiedFrame = 0; // same size, other layout
+            s.cur = cur; s.bytes = bytes; s.stride = stride; s.posOffset = posOffset;
             if (!s.logged)
             {
                 s.logged = true;
@@ -842,12 +1048,12 @@ namespace UltraRT
             }
         }
 
+        /// <summary>Forgets every skinned renderer. Their copies (and this frame's borrowed handles, already retired) may
+        /// still be read by frames in flight: retired, not released (ViewmodelShutdown flushes them).</summary>
         private void ReleaseViewmodelSkins()
         {
-            foreach (var s in _vmSkins.Values) s.prev?.Release();
+            foreach (var s in _vmSkins.Values) { VmRetire(s.prev); s.prev = null; s.cur = null; }
             _vmSkins.Clear();
-            foreach (var b in _vmDisposeNext) b?.Dispose();
-            _vmDisposeNext.Clear();
         }
 
         // ---------------------------------------------------------------- diagnostics

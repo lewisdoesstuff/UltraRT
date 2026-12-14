@@ -125,7 +125,7 @@ namespace UltraRT
             }
             _veilFogBuffer.SetData(fogRows);
             _cmd.SetRayTracingBufferParam(_veilShader, "_VeilPortalFog", _veilFogBuffer);
-            _cmd.DispatchRays(_veilShader, "RayGen", (uint)w, (uint)h, 1);
+            DispatchRaysLogged(_cmd, _veilShader, "RayGen", (uint)w, (uint)h, 1);
             _cmd.SetGlobalTexture(VeilTexId, _veilTex);
             _cmd.DrawProcedural(Matrix4x4.identity, _veilCompositeMat, 0, MeshTopology.Triangles, 3);
             _gpu?.End(_cmd, SlotVeils);

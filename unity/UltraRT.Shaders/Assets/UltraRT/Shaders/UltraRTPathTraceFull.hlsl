@@ -3,7 +3,7 @@
 
 // The `pathtrace` view mode (docs/path-tracing.md): multi-bounce paths with next-event estimation at every vertex.
 // Included by PathTrace.raytrace, whose RayGenPT entry point runs the same primary-hit code as RayGen (relight) and
-// calls PtIndirect / PtReflection where relight traces its single cache-terminated bounce and its reflection ray. The
+// calls PtLobes where relight traces its single cache-terminated bounce and its reflection ray. The
 // G-buffer is the same, so both denoiser paths (ours, DLSS RR) and every later pass read it unchanged.
 //
 // A path vertex:
@@ -241,91 +241,93 @@ float3 PtPath(RayDesc r, bool specular, float3 nPrev, float effectW, float2 cone
     return max(L, 0.0); // also drops NaN
 }
 
-// More light samples at the primary hit, averaged into `direct` and g_PlayerBlocked. Only with RIS (_LightSampling 1;
-// reference already takes every light). DLSS RR gets its direct light this way: uncorrelated from frame to frame, with
-// the noise bought down by samples instead of by reuse (docs/dlss.md).
-void PtMoreDirect(inout float3 direct, float3 pos, float3 n, uint layer, inout uint rng)
-{
-    int count = _LightSampling == 1 ? clamp((int)_PtParams2.w, 1, 4) : 1;
-    if (count <= 1) return;
-    float3 sum = direct, blocked = g_PlayerBlocked;
-    [loop] for (int k = 1; k < count; k++)
-    {
-        g_PlayerBlocked = 0;
-        sum += DirectLighting(pos, n, layer, rng);
-        blocked += g_PlayerBlocked;
-    }
-    float inv = 1.0 / (float)count;
-    direct = sum * inv;
-    g_PlayerBlocked = blocked * inv;
-}
+// More light samples at the primary hit (RayGenBody averages them into `direct` and g_PlayerBlocked). Only with RIS
+// (_LightSampling 1; reference already takes every light). DLSS RR gets its direct light this way: uncorrelated from
+// frame to frame, with the noise bought down by samples instead of by reuse (docs/dlss.md). RayGenBody runs them in the
+// same loop as the first sample: one inlined copy of the light sampler and its shadow rays.
+int PtLightSamples() { return _LightSampling == 1 ? clamp((int)_PtParams2.w, 1, 4) : 1; }
 
 int PtPaths() { return clamp((int)_PtParams.x, 1, 4); }
 int PtBounces() { return clamp((int)_PtParams.y, 1, 4); }
 
-// Indirect light at a primary hit: the mean of N cosine-sampled paths (the cosine pdf cancels Lambert's cos / pi).
-// n: shading normal (per-texel detail); nv: vertex normal (ray offset, hemisphere test); cone: the camera pixel's ray cone
-// at the hit (width, spread angle).
-float3 PtIndirect(float3 pos, float3 n, float3 nv, float2 cone, bool cacheWrite, float3 v0Direct, inout uint rng)
-{
-    int paths = PtPaths();
-    int bounces = PtBounces();
-    uint v0Slot = ULTRART_CACHE_NONE;
-    uint2 v0DirectHalf = 0;
-    if (cacheWrite)
-    {
-        v0Slot = CacheInsert(pos, nv);
-        v0DirectHalf = PackEmissionHalf(v0Direct);
-    }
-    float3 sum = 0;
-    [loop] for (int s = 0; s < paths; s++)
-    {
-        RayDesc b;
-        b.Origin = pos + nv * 0.02;
-        // Stratified over the paths in the radial coordinate.
-        b.Direction = CosineHemisphere(n, ((float)s + Rand(rng)) / (float)paths, Rand(rng));
-        if (dot(b.Direction, nv) < 1e-3) b.Direction = reflect(b.Direction, nv); // detail normal: stay above the surface
-        b.TMin = 0.0;
-        b.TMax = 1.0e4;
-        float dist;
-        float3 L = PtPath(b, false, n, 1.0, DiffuseCone(cone), bounces, s == 0 ? v0Slot : ULTRART_CACHE_NONE, v0DirectHalf, rng, dist);
-        float l = PtLuma(L);
-        if (_PtParams2.x > 0.0 && l > _PtParams2.x) L *= _PtParams2.x / l;
-        sum += L;
-    }
-    return sum / (float)paths;
-}
-
-// Radiance along the reflection direction(s) of a primary hit, as TraceReflection returns it (display units: every
-// sample is converted on its own, the reflection filter works on displayed values). dist: the first path's hit
-// distance (1000 = sky). pos, nv, n as PtIndirect; dir: the camera ray's direction at the hit.
-float3 PtReflection(float3 pos, float3 nv, float3 n, float3 dir, float roughness, float2 cone, inout uint rng, out float dist)
+// The secondary paths of a primary hit, both lobes in one loop: PtPath (its traces, light samples, portals, transparents
+// and cache tail) is inlined once instead of once per lobe, which nearly doubled RayGenPT's code and TraceRay sites
+// (docs/performance.md, "One shadow-ray trace site"). The diffuse paths run first, then the specular ones.
+// pos: primary hit; n: shading normal (per-texel detail); nv: vertex normal (ray offset, hemisphere test); dir: the
+// camera ray's direction at the hit; cone: the camera pixel's ray cone at the hit (width, spread angle).
+//   diffuse    indirect = the mean of N cosine-sampled paths (the cosine pdf cancels Lambert's cos / pi), each clamped
+//              by the firefly limit; the first one refreshes the cache (cacheWrite: vertex 0 = pos with v0Direct)
+//   spec       refl = radiance along the reflection direction(s), as TraceReflection returns it (display units: every
+//              sample is converted on its own, the reflection filter works on displayed values); one path on a mirror
+//              (one direction: more would only average the lighting noise behind it). dist: the first specular path's
+//              hit distance (1000 = sky).
+void PtLobes(float3 pos, float3 n, float3 nv, float3 dir, float roughness, float2 cone, bool diffuse, bool spec,
+             bool cacheWrite, float3 v0Direct, inout uint rng, out float3 indirect, out float3 refl, out float dist)
 {
     int paths = PtPaths();
     int bounces = PtBounces();
     bool glossy = roughness >= 0.03;
-    if (!glossy) paths = 1; // a mirror has one direction: more paths would only average the lighting noise behind it
-    float3 sum = 0;
-    dist = 1000.0;
-    [loop] for (int s = 0; s < paths; s++)
+    int nDiff = diffuse ? paths : 0;
+    int nSpec = spec ? (glossy ? paths : 1) : 0;
+    uint v0Slot = ULTRART_CACHE_NONE;
+    uint2 v0DirectHalf = 0;
+    if (cacheWrite && diffuse)
     {
+        v0Slot = CacheInsert(pos, nv);
+        v0DirectHalf = PackEmissionHalf(v0Direct);
+    }
+    float3 sumD = 0, sumS = 0;
+    dist = 1000.0;
+    [loop] for (int s = 0; s < nDiff + nSpec; s++)
+    {
+        bool specular = s >= nDiff;
+        int k = specular ? s - nDiff : s; // this path's index within its lobe
         RayDesc r;
         r.Origin = pos + nv * 0.02;
-        r.Direction = ReflectionDirection(n, dir, roughness, rng);
-        if (dot(r.Direction, nv) < 1e-3) r.Direction = reflect(dir, nv); // detail normal tilted the lobe below the surface
+        if (specular)
+        {
+            r.Direction = ReflectionDirection(n, dir, roughness, rng);
+            if (dot(r.Direction, nv) < 1e-3) r.Direction = reflect(dir, nv); // detail normal tilted the lobe below the surface
+        }
+        else
+        {
+            // Stratified over the paths in the radial coordinate.
+            r.Direction = CosineHemisphere(n, ((float)k + Rand(rng)) / (float)paths, Rand(rng));
+            if (dot(r.Direction, nv) < 1e-3) r.Direction = reflect(r.Direction, nv); // detail normal: stay above the surface
+        }
         r.TMin = 0.0;
         r.TMax = 1.0e4;
-        float d;
-        float3 c = LightToDisplay(PtPath(r, true, n, EffectLobeWeight(roughness), GlossyCone(cone, glossy ? roughness : 0.0), bounces, ULTRART_CACHE_NONE, 0, rng, d));
-        if (s == 0) dist = d;
-        if (glossy)
+        float effectW = 1.0;
+        float2 pathCone = DiffuseCone(cone);
+        uint slot = k == 0 ? v0Slot : ULTRART_CACHE_NONE;
+        if (specular)
         {
-            float l = PtLuma(c);
-            if (l > _ReflMaxRadiance) c *= _ReflMaxRadiance / l;
+            effectW = EffectLobeWeight(roughness);
+            pathCone = GlossyCone(cone, glossy ? roughness : 0.0);
+            slot = ULTRART_CACHE_NONE;
         }
-        sum += c;
+        float d;
+        float3 L = PtPath(r, specular, n, effectW, pathCone, bounces, slot, v0DirectHalf, rng, d);
+        if (specular)
+        {
+            float3 c = LightToDisplay(L);
+            if (k == 0) dist = d;
+            if (glossy)
+            {
+                float l = PtLuma(c);
+                if (l > _ReflMaxRadiance) c *= _ReflMaxRadiance / l;
+            }
+            sumS += c;
+        }
+        else
+        {
+            float l = PtLuma(L);
+            if (_PtParams2.x > 0.0 && l > _PtParams2.x) L *= _PtParams2.x / l;
+            sumD += L;
+        }
     }
-    return sum / (float)paths;
+    indirect = nDiff > 0 ? sumD / (float)nDiff : 0.0;
+    refl = nSpec > 0 ? sumS / (float)nSpec : 0.0;
 }
 
 #endif

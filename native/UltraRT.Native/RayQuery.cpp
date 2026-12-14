@@ -2,7 +2,19 @@
 //
 // Captures Unity's scene TLAS GPU virtual address by hooking ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure
 // (vtable slot 72) during GpuTimer's SlotRtas (slot 1), then dispatches compiled DXIL cs_6_5 RayQuery compute shaders
-// (VolumetricsRQ, ParticleLightRQ) directly on Unity's command list with zero shader-table rebuilds.
+// (VolumetricsRQ, ParticleLightRQ) with zero shader-table rebuilds.
+//
+// The dispatches are recorded into a command list of our own (an allocator ring with frame-fence waits, as Dlss.cpp's
+// kEventEvalOwn) and submitted with IUnityGraphicsD3D12v6/v7::ExecuteCommandList and per-resource state declarations:
+// inputs {expected, after} = {NON_PIXEL_SHADER_RESOURCE, NON_PIXEL_SHADER_RESOURCE}, outputs {UNORDERED_ACCESS,
+// UNORDERED_ACCESS}. Unity's tracked states are not queryable on 2022.3 (the obsolete IUnityGraphicsD3D12 is absent), so
+// this is the only way to get the transitions right: Volumetrics writes its depth texture as a compute UAV right before
+// the event and the shader reads it as an SRV. Events are configured with FlushCommandBuffers (Unity submits its earlier
+// work first, so the TLAS build is on the queue before our list) and without ModifiesCommandBuffersState: Unity's own
+// command list is never touched.
+//
+// TLAS lifetime: every kEventRtasBegin bumps a build generation and a dispatch runs only with a TLAS captured in the
+// current generation; UltraRT_RQ_InvalidateTlas (scene reset / RTAS teardown) bumps it too and forgets the address.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -35,6 +47,7 @@ namespace
 
     constexpr int kFrameRing = 16;
     constexpr int kDescRing  = 64;
+    constexpr int kAllocRing = 16; // two dispatches a frame: 8 frames of allocators before a wait
     constexpr int kSrvCount  = 13; // t1..t13
     constexpr int kUavCount  = 2;  // u0..u1
     constexpr int kDescPerSlot = kSrvCount + kUavCount;
@@ -52,6 +65,8 @@ namespace
     struct D3D12Api
     {
         ID3D12Device* (UNITY_INTERFACE_API* GetDevice)();
+        ID3D12Fence* (UNITY_INTERFACE_API* GetFrameFence)();
+        UINT64 (UNITY_INTERFACE_API* ExecuteCommandList)(ID3D12GraphicsCommandList*, int, UnityGraphicsD3D12ResourceState*);
         void (UNITY_INTERFACE_API* ConfigureEvent)(int, const UnityD3D12PluginEventConfig*);
         bool (UNITY_INTERFACE_API* CommandRecordingState)(UnityGraphicsD3D12RecordingState*);
     };
@@ -128,7 +143,6 @@ namespace
     };
 
     D3D12Api s_Api = {};
-    IUnityGraphicsD3D12* s_V1 = nullptr;
     bool s_HaveApi = false;
 
     SRWLOCK s_Lock = SRWLOCK_INIT;
@@ -138,12 +152,32 @@ namespace
     volatile LONG64 s_TlasCaptures = 0;
     volatile LONG64 s_VolDispatches = 0;
     volatile LONG64 s_PlDispatches = 0;
+    volatile LONG64 s_Skipped = 0;     // dispatch events that ran nothing (no current TLAS, ring slot in flight, list errors)
+    volatile LONG64 s_TlasMisses = 0;  // RTAS begin/end windows without a TLAS build in them
 
-    // Render-thread TLAS capture state
+    // Render-thread TLAS capture state. s_RtasGen is bumped by every kEventRtasBegin and by UltraRT_RQ_InvalidateTlas
+    // (main thread); s_TlasGen is the generation the captured address belongs to. A dispatch needs them equal.
     volatile LONG s_InRtasBuild = 0;
-    D3D12_GPU_VIRTUAL_ADDRESS s_SceneTlasVA = 0;
+    volatile LONG64 s_SceneTlasVA = 0;
+    volatile LONG s_RtasGen = 0;
+    volatile LONG s_TlasGen = -1;
+    volatile LONG s_WindowCaptured = 0;
+    volatile LONG s_LastWindowOk = 0;  // the last finished begin/end window captured a TLAS (UltraRT_RQ_HasTlas)
     BuildRtasFn s_OrigBuildRtas = nullptr;
     void** s_HookedVtbl = nullptr;
+
+    // Our own command lists (render thread), one per allocator: a pair is reused only once the frame fence passed its
+    // submission. ExecuteCommandList hands the list to Unity's submission thread, so re-recording a single list for the
+    // second dispatch of a frame could race that submission.
+    ID3D12CommandAllocator* s_Alloc[kAllocRing] = {};
+    ID3D12GraphicsCommandList* s_Lists[kAllocRing] = {};
+    UINT64 s_AllocFence[kAllocRing] = {};
+    int s_AllocCur = 0;
+    // The CB / descriptor ring slot's last submission: a slot is rewritten only after the GPU is done with it.
+    UINT64 s_SlotFence[kDescRing] = {};
+    int s_WarnCount = 0;
+
+    void InvalidateTlas();
 
     // Render-thread D3D12 objects
     ID3D12Device* s_Device = nullptr;
@@ -209,7 +243,9 @@ namespace
         NoteBuildThread(pDesc && pDesc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL);
         if (s_InRtasBuild && pDesc && pDesc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL)
         {
-            s_SceneTlasVA = pDesc->DestAccelerationStructureData;
+            InterlockedExchange64(&s_SceneTlasVA, (LONG64)pDesc->DestAccelerationStructureData);
+            InterlockedExchange(&s_TlasGen, InterlockedCompareExchange(&s_RtasGen, 0, 0));
+            InterlockedExchange(&s_WindowCaptured, 1);
             InterlockedIncrement64(&s_TlasCaptures);
         }
         s_OrigBuildRtas(self, pDesc, numPostbuild, pPostbuild);
@@ -249,12 +285,65 @@ namespace
         }
         s_HookedVtbl = nullptr;
         s_OrigBuildRtas = nullptr;
-        s_SceneTlasVA = 0;
+        InvalidateTlas();
+    }
+
+    // Forget the captured TLAS: the next dispatch needs a fresh capture (any thread).
+    void InvalidateTlas()
+    {
+        InterlockedIncrement(&s_RtasGen);
+        InterlockedExchange64(&s_SceneTlasVA, 0);
+        InterlockedExchange(&s_LastWindowOk, 0);
+    }
+
+    // The TLAS address of the current build generation, or 0 (stale: a reset since, or this window built none).
+    D3D12_GPU_VIRTUAL_ADDRESS CurrentTlas()
+    {
+        LONG gen = InterlockedCompareExchange(&s_RtasGen, 0, 0);
+        D3D12_GPU_VIRTUAL_ADDRESS va = (D3D12_GPU_VIRTUAL_ADDRESS)InterlockedCompareExchange64(&s_SceneTlasVA, 0, 0);
+        return InterlockedCompareExchange(&s_TlasGen, 0, 0) == gen ? va : 0;
+    }
+
+    bool WaitFence(UINT64 value, DWORD ms)
+    {
+        ID3D12Fence* f = s_Api.GetFrameFence ? s_Api.GetFrameFence() : nullptr;
+        if (!f || value == 0 || f->GetCompletedValue() >= value) return true;
+        HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!e) return false;
+        bool ok = SUCCEEDED(f->SetEventOnCompletion(value, e)) && WaitForSingleObject(e, ms) == WAIT_OBJECT_0;
+        CloseHandle(e);
+        return ok;
+    }
+
+    void Warn(const char* fmt, ...)
+    {
+        if (s_WarnCount >= 16) return; // a status line per problem, not per frame
+        s_WarnCount++;
+        char buf[512];
+        va_list args;
+        va_start(args, fmt);
+        vsnprintf(buf, sizeof buf, fmt, args);
+        va_end(args);
+        SetStatus("%s", buf);
     }
 
     void ReleaseResources()
     {
         InterlockedExchange(&s_Ready, 0);
+        // The GPU may still run our last lists (a device re-init, the plugin's unload): let them finish first.
+        UINT64 last = 0;
+        for (int i = 0; i < kAllocRing; i++) if (s_AllocFence[i] > last) last = s_AllocFence[i];
+        if (s_HaveApi && s_RtInit && last && !WaitFence(last, 2000)) OutputDebugStringA("[UltraRT.RayQuery] release: GPU still busy after 2 s\n");
+        for (int i = 0; i < kAllocRing; i++)
+        {
+            if (s_Lists[i]) s_Lists[i]->Release();
+            s_Lists[i] = nullptr;
+            if (s_Alloc[i]) s_Alloc[i]->Release();
+            s_Alloc[i] = nullptr;
+            s_AllocFence[i] = 0;
+        }
+        s_AllocCur = 0;
+        for (int i = 0; i < kDescRing; i++) s_SlotFence[i] = 0;
         if (s_CbBuf && s_CbMapped) s_CbBuf->Unmap(0, nullptr);
         s_CbMapped = nullptr;
         if (s_CbBuf) s_CbBuf->Release(); s_CbBuf = nullptr;
@@ -263,8 +352,9 @@ namespace
         if (s_VolPso) s_VolPso->Release(); s_VolPso = nullptr;
         if (s_RootSig) s_RootSig->Release(); s_RootSig = nullptr;
         s_Device = nullptr;
-        s_SceneTlasVA = 0;
+        InvalidateTlas();
         s_RtInit = s_RtFailed = false;
+        s_WarnCount = 0;
     }
 
     bool RenderThreadInit()
@@ -395,10 +485,26 @@ namespace
         if (FAILED(hr)) { SetStatus("CB Map failed (hr=0x%08X)", (unsigned)hr); return false; }
         s_CbMapped = static_cast<uint8_t*>(p);
 
+        if (!s_Api.GetFrameFence || !s_Api.ExecuteCommandList) { SetStatus("IUnityGraphicsD3D12 has no GetFrameFence / ExecuteCommandList"); return false; }
+        for (int i = 0; i < kAllocRing; i++)
+        {
+            hr = s_Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s_Alloc[i]));
+            if (FAILED(hr)) { SetStatus("CreateCommandAllocator failed (hr=0x%08X)", (unsigned)hr); return false; }
+            s_Alloc[i]->SetName(L"UltraRT RayQuery allocator");
+            s_AllocFence[i] = 0;
+            hr = s_Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s_Alloc[i], nullptr, IID_PPV_ARGS(&s_Lists[i]));
+            if (FAILED(hr)) { SetStatus("CreateCommandList failed (hr=0x%08X)", (unsigned)hr); return false; }
+            s_Lists[i]->SetName(L"UltraRT RayQuery");
+            hr = s_Lists[i]->Close();
+            if (FAILED(hr)) { SetStatus("command list Close failed (hr=0x%08X)", (unsigned)hr); return false; }
+        }
+        s_AllocCur = 0;
+
         s_RtFailed = false;
         s_RtInit = true;
         InterlockedExchange(&s_Ready, 1);
-        SetStatus("ready: DXR Tier 1.1 RayQuery (VolumetricsRQ + ParticleLightRQ, %d ring slots)", kDescRing);
+        SetStatus("ready: DXR Tier 1.1 RayQuery (VolumetricsRQ + ParticleLightRQ, %d ring slots, own command list x %d allocators)",
+                  kDescRing, kAllocRing);
         return true;
     }
 
@@ -490,50 +596,92 @@ namespace
         }
     }
 
+    // A resource the dispatch reads (NON_PIXEL_SHADER_RESOURCE) or writes (UNORDERED_ACCESS): declared to Unity with
+    // ExecuteCommandList, which transitions it from its tracked state before our list runs and records the state after.
     struct TrackedRes
     {
         ID3D12Resource* res;
-        D3D12_RESOURCE_STATES orig;
-        D3D12_RESOURCE_STATES want;
+        D3D12_RESOURCE_STATES state;
     };
 
-    void PushUnique(TrackedRes* list, int& count, int maxCount, ID3D12Resource* res, D3D12_RESOURCE_STATES want)
+    void PushUnique(TrackedRes* list, int& count, int maxCount, ID3D12Resource* res, D3D12_RESOURCE_STATES state)
     {
         if (!res || count >= maxCount) return;
         for (int i = 0; i < count; i++) if (list[i].res == res) return;
-        D3D12_RESOURCE_STATES orig = want;
-        if (s_V1) s_V1->GetResourceState(res, &orig);
-        list[count++] = { res, orig, want };
+        // Upload / readback heap buffers live in GENERIC_READ / COPY_DEST for good: never declare a transition for them.
+        D3D12_HEAP_PROPERTIES hp = {};
+        D3D12_HEAP_FLAGS hf = D3D12_HEAP_FLAG_NONE;
+        if (SUCCEEDED(res->GetHeapProperties(&hp, &hf)) && (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK))
+            return;
+        list[count++] = { res, state };
     }
 
-    void TransitionAll(ID3D12GraphicsCommandList* cl, const TrackedRes* list, int count, bool restore)
+    // The ring slot for this dispatch's constants and descriptors, once the GPU is done with its last use. -1 = skip.
+    int AcquireRingSlot()
     {
-        D3D12_RESOURCE_BARRIER b[16] = {};
-        int nb = 0;
-        for (int i = 0; i < count; i++)
+        int ring = s_DescCur;
+        s_DescCur = (s_DescCur + 1) % kDescRing;
+        if (!WaitFence(s_SlotFence[ring], 1000))
         {
-            D3D12_RESOURCE_STATES from = restore ? list[i].want : list[i].orig;
-            D3D12_RESOURCE_STATES to   = restore ? list[i].orig : list[i].want;
-            if (from == to) continue;
-            b[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b[nb].Transition.pResource = list[i].res;
-            b[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b[nb].Transition.StateBefore = from;
-            b[nb].Transition.StateAfter = to;
-            nb++;
+            Warn("dispatch skipped: CB/descriptor ring slot %d still in flight after 1 s", ring);
+            return -1;
         }
-        if (nb > 0) cl->ResourceBarrier((UINT)nb, b);
+        return ring;
+    }
+
+    // Opens the next allocator's command list once the GPU has finished with that pair. False = skip this dispatch.
+    bool BeginOwnList(int& allocIdx)
+    {
+        int i = s_AllocCur;
+        if (!WaitFence(s_AllocFence[i], 1000))
+        {
+            Warn("dispatch skipped: command allocator %d still in flight after 1 s", i);
+            return false;
+        }
+        HRESULT hr = s_Alloc[i]->Reset();
+        if (FAILED(hr)) { Warn("dispatch skipped: allocator Reset failed (hr=0x%08X)", (unsigned)hr); return false; }
+        hr = s_Lists[i]->Reset(s_Alloc[i], nullptr);
+        if (FAILED(hr)) { Warn("dispatch skipped: command list Reset failed (hr=0x%08X)", (unsigned)hr); return false; }
+        s_AllocCur = (i + 1) % kAllocRing;
+        allocIdx = i;
+        return true;
+    }
+
+    // Closes and submits our list through Unity with the resources' state declarations. False = nothing submitted.
+    bool SubmitOwnList(int allocIdx, int ring, const TrackedRes* tracked, int nt)
+    {
+        ID3D12GraphicsCommandList* list = s_Lists[allocIdx];
+        HRESULT hr = list->Close();
+        if (FAILED(hr)) { Warn("dispatch dropped: command list Close failed (hr=0x%08X)", (unsigned)hr); return false; }
+        UnityGraphicsD3D12ResourceState st[16] = {};
+        int n = 0;
+        for (int k = 0; k < nt && n < 16; k++) st[n++] = { tracked[k].res, tracked[k].state, tracked[k].state };
+        UINT64 v = s_Api.ExecuteCommandList(list, n, st);
+        s_AllocFence[allocIdx] = v;
+        s_SlotFence[ring] = v;
+        return true;
+    }
+
+    // Recorded at the start of our list: the TLAS build and Unity's earlier UAV writes (submitted before us by the event's
+    // FlushCommandBuffers) are complete before the ray queries read them.
+    void GlobalUavBarrier(ID3D12GraphicsCommandList* cl)
+    {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b.UAV.pResource = nullptr;
+        cl->ResourceBarrier(1, &b);
     }
 
     void DispatchVol(const VolRqFrame& f)
     {
-        if (!s_SceneTlasVA || !f.outTex || !f.beamOutTex || !f.depthTex || f.width <= 0 || f.height <= 0) return;
-        UnityGraphicsD3D12RecordingState rs = {};
-        if (!s_Api.CommandRecordingState(&rs) || !rs.commandList) return;
-        ID3D12GraphicsCommandList* cl = rs.commandList;
+        if (!f.outTex || !f.beamOutTex || !f.depthTex || f.width <= 0 || f.height <= 0) { InterlockedIncrement64(&s_Skipped); return; }
+        D3D12_GPU_VIRTUAL_ADDRESS tlas = CurrentTlas();
+        if (!tlas) { InterlockedIncrement64(&s_Skipped); return; } // no TLAS of this build generation (scene reset, no build)
 
-        int ring = s_DescCur;
-        s_DescCur = (s_DescCur + 1) % kDescRing;
+        int ring = AcquireRingSlot();
+        int alloc = -1;
+        if (ring < 0 || !BeginOwnList(alloc)) { InterlockedIncrement64(&s_Skipped); return; }
+        ID3D12GraphicsCommandList* cl = s_Lists[alloc];
 
         // Upload CB
         static_assert(sizeof(VolRqFrame) - offsetof(VolRqFrame, invViewProj) <= kCbStride, "VolCB exceeds kCbStride");
@@ -579,13 +727,12 @@ namespace
         PushUnique(tracked, nt, 16, f.outTex, kUav);
         PushUnique(tracked, nt, 16, f.beamOutTex, kUav);
 
-        TransitionAll(cl, tracked, nt, false);
-
+        GlobalUavBarrier(cl);
         ID3D12DescriptorHeap* heaps[] = { s_Heap };
         cl->SetDescriptorHeaps(1, heaps);
         cl->SetComputeRootSignature(s_RootSig);
         cl->SetPipelineState(s_VolPso);
-        cl->SetComputeRootShaderResourceView(0, s_SceneTlasVA);
+        cl->SetComputeRootShaderResourceView(0, tlas);
         cl->SetComputeRootConstantBufferView(1, cbVA);
         cl->SetComputeRootDescriptorTable(2, GpuAt(0));
         cl->SetComputeRootDescriptorTable(3, GpuAt(kSrvCount));
@@ -596,19 +743,20 @@ namespace
         uavB[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; uavB[1].UAV.pResource = f.beamOutTex;
         cl->ResourceBarrier(2, uavB);
 
-        TransitionAll(cl, tracked, nt, true);
+        if (!SubmitOwnList(alloc, ring, tracked, nt)) { InterlockedIncrement64(&s_Skipped); return; }
         InterlockedIncrement64(&s_VolDispatches);
     }
 
     void DispatchPl(const PlRqFrame& f)
     {
-        if (!s_SceneTlasVA || !f.outTex || f.gridX <= 0 || f.gridY <= 0 || f.gridZ <= 0) return;
-        UnityGraphicsD3D12RecordingState rs = {};
-        if (!s_Api.CommandRecordingState(&rs) || !rs.commandList) return;
-        ID3D12GraphicsCommandList* cl = rs.commandList;
+        if (!f.outTex || f.gridX <= 0 || f.gridY <= 0 || f.gridZ <= 0) { InterlockedIncrement64(&s_Skipped); return; }
+        D3D12_GPU_VIRTUAL_ADDRESS tlas = CurrentTlas();
+        if (!tlas) { InterlockedIncrement64(&s_Skipped); return; } // no TLAS of this build generation (scene reset, no build)
 
-        int ring = s_DescCur;
-        s_DescCur = (s_DescCur + 1) % kDescRing;
+        int ring = AcquireRingSlot();
+        int alloc = -1;
+        if (ring < 0 || !BeginOwnList(alloc)) { InterlockedIncrement64(&s_Skipped); return; }
+        ID3D12GraphicsCommandList* cl = s_Lists[alloc];
 
         // Upload CB
         static_assert(sizeof(PlRqFrame) - offsetof(PlRqFrame, invViewProj) <= kCbStride, "PlCB exceeds kCbStride");
@@ -656,13 +804,12 @@ namespace
         PushUnique(tracked, nt, 16, f.portalTravelsBuf, kSrv);
         PushUnique(tracked, nt, 16, f.outTex, kUav);
 
-        TransitionAll(cl, tracked, nt, false);
-
+        GlobalUavBarrier(cl);
         ID3D12DescriptorHeap* heaps[] = { s_Heap };
         cl->SetDescriptorHeaps(1, heaps);
         cl->SetComputeRootSignature(s_RootSig);
         cl->SetPipelineState(s_PlPso);
-        cl->SetComputeRootShaderResourceView(0, s_SceneTlasVA);
+        cl->SetComputeRootShaderResourceView(0, tlas);
         cl->SetComputeRootConstantBufferView(1, cbVA);
         cl->SetComputeRootDescriptorTable(2, GpuAt(0));
         cl->SetComputeRootDescriptorTable(3, GpuAt(kSrvCount));
@@ -673,7 +820,7 @@ namespace
         uavB.UAV.pResource = f.outTex;
         cl->ResourceBarrier(1, &uavB);
 
-        TransitionAll(cl, tracked, nt, true);
+        if (!SubmitOwnList(alloc, ring, tracked, nt)) { InterlockedIncrement64(&s_Skipped); return; }
         InterlockedIncrement64(&s_PlDispatches);
     }
 }
@@ -683,11 +830,20 @@ void RayQuery_OnRtasBuild(ID3D12GraphicsCommandList* cl, bool begin)
     if (begin)
     {
         EnsureBuildRtasHook(cl);
+        // A new build generation: the dispatches after this need the TLAS this window captures, not last frame's (whose
+        // memory Unity may have freed or reused since, e.g. after a scene reset).
+        InterlockedIncrement(&s_RtasGen);
+        InterlockedExchange(&s_WindowCaptured, 0);
         InterlockedExchange(&s_InRtasBuild, 1);
     }
     else
     {
         InterlockedExchange(&s_InRtasBuild, 0);
+        bool captured = InterlockedCompareExchange(&s_WindowCaptured, 0, 0) != 0;
+        InterlockedExchange(&s_LastWindowOk, captured ? 1 : 0);
+        if (!captured && InterlockedIncrement64(&s_TlasMisses) == 1)
+            SetStatus("RTAS build window without a TLAS build (hook %s): RayQuery dispatches skip until one is captured",
+                      s_OrigBuildRtas ? "installed" : "missing");
     }
 }
 
@@ -709,27 +865,30 @@ void RayQuery_OnDeviceEvent(UnityGfxDeviceEventType type)
     if (!g || g->GetRenderer() != kUnityGfxRendererD3D12) return;
     if (auto v7 = u->Get<IUnityGraphicsD3D12v7>())
     {
-        s_Api = { v7->GetDevice, v7->ConfigureEvent, v7->CommandRecordingState };
+        s_Api = { v7->GetDevice, v7->GetFrameFence, v7->ExecuteCommandList, v7->ConfigureEvent, v7->CommandRecordingState };
         s_HaveApi = true;
     }
     else if (auto v6 = u->Get<IUnityGraphicsD3D12v6>())
     {
-        s_Api = { v6->GetDevice, v6->ConfigureEvent, v6->CommandRecordingState };
+        s_Api = { v6->GetDevice, v6->GetFrameFence, v6->ExecuteCommandList, v6->ConfigureEvent, v6->CommandRecordingState };
         s_HaveApi = true;
     }
-    s_V1 = u->Get<IUnityGraphicsD3D12>();
     if (!s_HaveApi) { SetStatus("IUnityGraphicsD3D12v6/v7 not available"); return; }
 
     UnityD3D12PluginEventConfig cfg = {};
     cfg.graphicsQueueAccess = kUnityD3D12GraphicsQueueAccess_DontCare;
-    cfg.flags = kUnityD3D12EventConfigFlag_ModifiesCommandBuffersState;
+    // Our own command list (Dlss.cpp's kEventEvalOwn pattern): Unity submits what it recorded so far (the TLAS build, the
+    // compute passes writing our inputs) before ExecuteCommandList queues ours. Unity's list is never touched, so no
+    // ModifiesCommandBuffersState (with it, Unity also dropped its render-target bindings: docs/performance.md, "The
+    // RayQuery bridge hid the composite").
+    cfg.flags = kUnityD3D12EventConfigFlag_FlushCommandBuffers;
     cfg.ensureActiveRenderTextureIsBound = false;
     s_Api.ConfigureEvent(kEventVol, &cfg);
     s_Api.ConfigureEvent(kEventPl, &cfg);
     cfg.flags = 0; // RTAS begin/end touch no command-buffer state
     s_Api.ConfigureEvent(kEventRtasBegin, &cfg);
     s_Api.ConfigureEvent(kEventRtasEnd, &cfg);
-    SetStatus("D3D12 interfaces ready (v1 state query %s); waiting for first event", s_V1 ? "ok" : "none");
+    SetStatus("D3D12 interfaces ready (own command list, FlushCommandBuffers); waiting for first event");
 }
 
 bool RayQuery_OnRenderEvent(int eventId, void* data)
@@ -749,6 +908,7 @@ bool RayQuery_OnRenderEvent(int eventId, void* data)
     }
     int slot = (int)(intptr_t)data;
     if (slot < 0 || slot >= kFrameRing) return true;
+    if (s_RtFailed) return true;
     if (eventId == kEventVol)
     {
         VolRqFrame f = s_VolFrames[slot];
@@ -776,7 +936,17 @@ ULTRART_API int UltraRT_RQ_GetRingSize() { return kFrameRing; }
 ULTRART_API int UltraRT_RQ_GetVolFrameSize() { return (int)sizeof(VolRqFrame); }
 ULTRART_API int UltraRT_RQ_GetPlFrameSize() { return (int)sizeof(PlRqFrame); }
 ULTRART_API int UltraRT_RQ_IsReady() { return s_HaveApi && !s_RtFailed ? 1 : 0; }
-ULTRART_API int UltraRT_RQ_HasTlas() { return InterlockedCompareExchange64(&s_TlasCaptures, 0, 0) > 0 && s_SceneTlasVA != 0 ? 1 : 0; }
+// 1 when the last finished RTAS build window captured a TLAS and no reset came since (main thread: a hint for choosing
+// the RayQuery path; the render thread checks the build generation itself before each dispatch).
+ULTRART_API int UltraRT_RQ_HasTlas()
+{
+    return InterlockedCompareExchange64(&s_TlasCaptures, 0, 0) > 0 && InterlockedCompareExchange64(&s_SceneTlasVA, 0, 0) != 0 &&
+           InterlockedCompareExchange(&s_LastWindowOk, 0, 0) != 0 ? 1 : 0;
+}
+// Main thread, on a scene reset / RTAS teardown: forget the captured TLAS address (its memory goes with the old RTAS).
+ULTRART_API void UltraRT_RQ_InvalidateTlas() { InvalidateTlas(); }
+// Dispatch events that ran nothing (no TLAS of the current build generation, ring slot in flight, command list errors).
+ULTRART_API long long UltraRT_RQ_GetSkipped() { return InterlockedCompareExchange64(&s_Skipped, 0, 0); }
 ULTRART_API long long UltraRT_RQ_GetVolDispatches() { return InterlockedCompareExchange64(&s_VolDispatches, 0, 0); }
 ULTRART_API long long UltraRT_RQ_GetPlDispatches() { return InterlockedCompareExchange64(&s_PlDispatches, 0, 0); }
 

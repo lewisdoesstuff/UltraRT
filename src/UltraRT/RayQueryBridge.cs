@@ -9,8 +9,11 @@ namespace UltraRT
     /// <summary>
     /// Managed wrapper for UltraRT.Native.dll's D3D12 cs_6_5 inline RayQuery bridge (RayQuery.cpp, Wave 3).
     /// Hooks Unity's scene TLAS build during <see cref="BeginRtasBuild"/>/<see cref="EndRtasBuild"/> and dispatches
-    /// native RayQuery compute shaders for Volumetrics and ParticleLight directly on Unity's command list, eliminating
-    /// Unity's per-DispatchRays shader-table rebuilds (~1.25 ms RT-CPU in 8-x).
+    /// native RayQuery compute shaders for Volumetrics and ParticleLight in a command list of its own, submitted through
+    /// IUnityGraphicsD3D12v7::ExecuteCommandList with resource-state declarations (inputs NON_PIXEL_SHADER_RESOURCE,
+    /// outputs UNORDERED_ACCESS), eliminating Unity's per-DispatchRays shader-table rebuilds (~1.25 ms RT-CPU in 8-x).
+    /// A dispatch runs only against the TLAS captured in the current build generation: every BeginRtasBuild starts one,
+    /// <see cref="InvalidateTlas"/> (scene reset) forgets the address. -ultrart-norq: no bridge, the .raytrace shaders.
     /// </summary>
     internal sealed class RayQueryBridge
     {
@@ -105,6 +108,7 @@ namespace UltraRT
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr PtrFn();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int IntFn();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long LongFn();
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void VoidFn();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SetVolFn(int slot, ref VolRqFrame f);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SetPlFn(int slot, ref PlRqFrame f);
 
@@ -120,7 +124,11 @@ namespace UltraRT
         private readonly PtrFn _getStatus;
         private readonly SetVolFn _setVol;
         private readonly SetPlFn _setPl;
+        private readonly VoidFn _invalidateTlas;
+        private readonly LongFn _skipped;
         private int _volSlot, _plSlot;
+        private int _usableFrame = -1;
+        private bool _usable;
 
         public bool Ready => _isReady() != 0;
         public bool HasTlas => _hasTlas() != 0;
@@ -130,6 +138,29 @@ namespace UltraRT
         private readonly PtrFn _getBuildThreads;
         /// <summary>Threads that recorded acceleration structure builds ("tid:blas/tlas", overlaps), or "" (older native build).</summary>
         public string BuildThreads => _getBuildThreads != null ? Marshal.PtrToStringAnsi(_getBuildThreads()) ?? "" : "";
+        /// <summary>Dispatch events that ran nothing (no TLAS of the current build generation, a ring slot still in flight, a
+        /// command list error); -1 = older native build.</summary>
+        public long Skipped => _skipped != null ? _skipped() : -1;
+
+        /// <summary>Whether this frame's passes take the RayQuery path: Ready and HasTlas, read once per frame so the
+        /// volumetrics and the particle light (and their binds) agree even when the render thread moves on in between.</summary>
+        public bool Usable
+        {
+            get
+            {
+                int frame = Time.frameCount;
+                if (frame != _usableFrame) { _usableFrame = frame; _usable = Ready && HasTlas; }
+                return _usable;
+            }
+        }
+
+        /// <summary>Main thread, on a scene reset / RTAS teardown: the native side forgets the captured TLAS address (its
+        /// memory goes with the old RTAS), so no dispatch runs against it before the next build captures a new one.</summary>
+        public void InvalidateTlas()
+        {
+            _invalidateTlas?.Invoke();
+            _usableFrame = -1;
+        }
 
         private RayQueryBridge(IntPtr module)
         {
@@ -151,6 +182,10 @@ namespace UltraRT
             _getBuildThreads = bt != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<PtrFn>(bt) : null;
             _setVol = Get<SetVolFn>(module, "UltraRT_RQ_SetVolFrame");
             _setPl = Get<SetPlFn>(module, "UltraRT_RQ_SetPlFrame");
+            IntPtr inv = GetProcAddress(module, "UltraRT_RQ_InvalidateTlas");
+            _invalidateTlas = inv != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<VoidFn>(inv) : null;
+            IntPtr sk = GetProcAddress(module, "UltraRT_RQ_GetSkipped");
+            _skipped = sk != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<LongFn>(sk) : null;
         }
 
         private static T Get<T>(IntPtr module, string name) where T : Delegate
@@ -196,11 +231,13 @@ namespace UltraRT
 
         /// <summary>
         /// Puts the camera's render targets back after a dispatch event (set by the plugin: the main camera's colour, outline
-        /// and view-normal targets and its depth). The dispatch events are configured with ModifiesCommandBuffersState
-        /// (RayQuery.cpp: we change the descriptor heaps, root signature and PSO on Unity's list), and with that flag Unity
-        /// also drops its render-target bindings: every draw recorded after the event in the same camera command buffer
-        /// (the RT composite, the volumetric and veil composites) went nowhere, so the screen showed the game's frame
-        /// (2026-11-21, docs/performance.md "The RayQuery bridge hid the composite"; GpuTimer.cpp had the same trap).
+        /// and view-normal targets and its depth). Until 2026-12 the dispatch events recorded into Unity's own list and were
+        /// configured with ModifiesCommandBuffersState, and with that flag Unity also dropped its render-target bindings:
+        /// every draw recorded after the event in the same camera command buffer (the RT composite, the volumetric and veil
+        /// composites) went nowhere, so the screen showed the game's frame (2026-11-21, docs/performance.md "The RayQuery
+        /// bridge hid the composite"; GpuTimer.cpp had the same trap). The events now use our own command list with
+        /// FlushCommandBuffers only and leave Unity's list alone (as DLSS RR's own-list evaluate, which needs no restore),
+        /// so this is a safeguard: one SetRenderTarget per event, kept until a bench A/B shows it can go.
         /// </summary>
         public static Action<CommandBuffer> RestoreTargets;
 

@@ -65,9 +65,12 @@ Shader "UltraRT/ViewmodelGBuffer"
             float4x4 _VMPrevDelta;     // global, set before each draw: view space now -> view space last frame (rigid)
             // Skinned renderers: last frame's skinned vertex buffer (a copy Plugin.Viewmodel.cs makes after the draws), in
             // the same object space as this frame's POSITION. x 1 = use it, y bytes per vertex, z first vertex of the
-            // submesh's index range (base vertex), w byte offset of the position in a vertex.
+            // submesh's index range (base vertex), w byte offset of the position in a vertex. _VMPrevSkinLimit: x vertices,
+            // y bytes in _VMPrevVerts; a vertex past them (a mesh that changed under the copy) keeps this frame's position
+            // instead of reading past the end of the buffer.
             ByteAddressBuffer _VMPrevVerts;
             float4 _VMPrevSkin;
+            float4 _VMPrevSkinLimit;
 
             struct appdata
             {
@@ -96,7 +99,12 @@ Shader "UltraRT/ViewmodelGBuffer"
                 // this one; then the renderer's rigid motion relative to the camera.
                 float3 prevObj = v.vertex.xyz;
                 if (_VMPrevSkin.x > 0.5)
-                    prevObj = asfloat(_VMPrevVerts.Load3((vid + (uint)_VMPrevSkin.z) * (uint)_VMPrevSkin.y + (uint)_VMPrevSkin.w));
+                {
+                    uint index = vid + (uint)_VMPrevSkin.z;
+                    uint addr = index * (uint)_VMPrevSkin.y + (uint)_VMPrevSkin.w;
+                    if (index < (uint)_VMPrevSkinLimit.x && addr + 12u <= (uint)_VMPrevSkinLimit.y)
+                        prevObj = asfloat(_VMPrevVerts.Load3(addr));
+                }
                 float3 prevView = mul(_VMPrevDelta, float4(UnityObjectToViewPos(prevObj), 1.0)).xyz;
                 o.pos = mul(UNITY_MATRIX_P, float4(view, 1.0));
                 o.cur = o.pos;

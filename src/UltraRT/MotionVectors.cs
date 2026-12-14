@@ -47,7 +47,9 @@ namespace UltraRT
         private ComputeBuffer _skin;
         private int _skinCapacity, _skinUsed;
         private readonly Dictionary<int, Stack<int>> _freeRegions = new Dictionary<int, Stack<int>>();
-        private readonly List<GraphicsBuffer> _pending = new List<GraphicsBuffer>(); // vertex buffer handles of the last recording
+        private struct RetiredBuffer { public GraphicsBuffer buf; public int frame; }
+        private readonly List<RetiredBuffer> _pending = new List<RetiredBuffer>(); // borrowed skinned vertex buffers retired after frames in flight finish
+        private const int RetireFrameDelay = 4;
 
         /// <summary>Bumped whenever the pose buffer is reallocated (its contents are lost: every pose is invalid for a frame).</summary>
         public int Generation { get; private set; }
@@ -148,9 +150,14 @@ namespace UltraRT
             Shader.SetGlobalBuffer(IdPrevSkin, _skin);
             CopiesLastFrame = _copies;
             _copies = 0;
-            // The command buffer that used last frame's vertex buffer handles has executed by now.
-            foreach (var gb in _pending) gb.Dispose();
-            _pending.Clear();
+            // Retire borrowed skinned vertex buffer handles once in-flight D3D12 frames have finished.
+            int now = Time.frameCount;
+            for (int i = _pending.Count - 1; i >= 0; i--)
+            {
+                if (now - _pending[i].frame < RetireFrameDelay) continue;
+                _pending[i].buf.Dispose();
+                _pending.RemoveAt(i);
+            }
         }
 
         /// <summary>
@@ -165,12 +172,19 @@ namespace UltraRT
             try { vb = smr.GetVertexBuffer(); }
             catch (Exception) { return false; }
             if (vb == null) return false;
-            _pending.Add(vb);
-            if ((vb.target & GraphicsBuffer.Target.Raw) == 0 || vb.stride <= 0) return false;
+            _pending.Add(new RetiredBuffer { buf = vb, frame = Time.frameCount });
+            if (!vb.IsValid() || (vb.target & GraphicsBuffer.Target.Raw) == 0 || vb.stride < 12 || (vb.stride & 3) != 0) return false;
             int count = Math.Min(vertices, vb.count);
             if (count <= 0) return false;
             var mesh = smr.sharedMesh;
-            int offset = mesh != null ? Math.Max(0, mesh.GetVertexAttributeOffset(VertexAttribute.Position)) : 0;
+            if (mesh == null) return false;
+            if (!mesh.HasVertexAttribute(VertexAttribute.Position)
+                || mesh.GetVertexAttributeStream(VertexAttribute.Position) != 0
+                || mesh.GetVertexAttributeFormat(VertexAttribute.Position) != VertexAttributeFormat.Float32
+                || mesh.GetVertexAttributeDimension(VertexAttribute.Position) < 3)
+                return false;
+            int offset = mesh.GetVertexAttributeOffset(VertexAttribute.Position);
+            if (offset < 0 || (offset & 3) != 0 || offset + 12 > vb.stride) return false;
             cmd.SetComputeBufferParam(_copy, _kCopy, IdSkinSrc, vb);
             cmd.SetComputeBufferParam(_copy, _kCopy, IdCopyDst, _skin);
             cmd.SetComputeIntParam(_copy, IdCount, count);
@@ -210,7 +224,7 @@ namespace UltraRT
 
         public void Dispose()
         {
-            foreach (var gb in _pending) gb.Dispose();
+            foreach (var entry in _pending) entry.buf.Dispose();
             _pending.Clear();
             _slotBuffer?.Release(); _slotBuffer = null;
             _skin?.Release(); _skin = null;

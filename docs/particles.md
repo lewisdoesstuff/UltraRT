@@ -9,8 +9,7 @@ Code: `src/UltraRT/LitParticles.cs` (which materials, the shader swap), `src/Ult
 volume: settings, resources, dispatch), `src/UltraRT/Plugin.Particles.cs` (wiring, flags, globals),
 `src/UltraRT/ParticleSurvey.cs` (the survey); shaders `ParticleLight.raytrace` (DXR raygen fallback),
 `native/UltraRT.Native/shaders/ParticleLightRQ.hlsl` + `native/UltraRT.Native/RayQuery.cpp` + `src/UltraRT/RayQueryBridge.cs`
-(native D3D12 `cs_6_5` inline `RayQuery` path used by default since 2026-11-21; bench A/B `pl.rayQuery=0`, eliminating Unity's
-per-`DispatchRays` shader-table rebuild and cutting render-thread CPU from ~0.83 ms to ~0.03 ms in 8-x), `ParticleLight.compute`
+(native D3D12 `cs_6_5` inline `RayQuery` path used by default since 2026-11-21; `-ultrart-norq` or bench A/B `pl.rayQuery=0` falls back to `ParticleLight.raytrace`; since 2026-12-14 submitted on its own command list with v7 state declarations and per-build TLAS generation checks; previously measured cutting render-thread CPU from ~0.83 ms to ~0.03 ms in 8-x before the own-list transition fix), `ParticleLight.compute`
 (temporal filter), `LitParticle.shader` (the replacement material shader), and an `ULTRART_LIGHT_ISOTROPIC` switch in
 `UltraRTLights.hlsl`. Bench suites `particles-survey` and `particles`; bench effect kinds `blood` and `dust`.
 

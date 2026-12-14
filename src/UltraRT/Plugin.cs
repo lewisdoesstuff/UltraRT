@@ -109,9 +109,34 @@ namespace UltraRT
         private bool _ptPrewarmed, _ptPrewarmWanted;
         private int _ptPrewarmFrame = -10;
         /// <summary>RayGenImg (1) / RayGenPTImg (2) dispatched once this session (Trace: their pipelines are warmed ahead of the
-        /// first portal image); _imgPrewarmFirst until the session's first lit trace.</summary>
+        /// first portal image, on the first traced frame of a level with portal sides).</summary>
         private int _imgPrewarmed;
-        private bool _imgPrewarmFirst = true;
+        /// <summary>-ultrart-norq: no native RayQuery bridge; Volumetrics.raytrace / ParticleLight.raytrace as before Wave 3.</summary>
+        private bool _noRayQuery;
+        /// <summary>The RT scene whose warm-hit-group-only RTAS was last reported as skipped (OnCameraPreRender).</summary>
+        private SceneProxies _emptySkipLoggedFor;
+
+        /// <summary>Set in Awake: <see cref="DispatchRaysLogged"/> writes to the plugin's log.</summary>
+        internal static BepInEx.Logging.ManualLogSource RtLog;
+        private static readonly HashSet<long> RayGenSeen = new HashSet<long>();
+
+        /// <summary>
+        /// CommandBuffer.DispatchRays that logs the first dispatch of each ray generation of each shader object (a reloaded
+        /// bundle counts again). The driver compiles a ray tracing pipeline on its first dispatch on the render thread (16-33 s
+        /// after a shader change, docs/path-tracing.md "Warm-up"): if that hangs, the last of these lines in LogOutput.log
+        /// names the entry point. Logged when recorded, just before the render thread runs it (BepInEx flushes its disk log
+        /// on a timer, so the line gets out even while the render thread is stuck).
+        /// </summary>
+        internal static void DispatchRaysLogged(CommandBuffer cmd, RayTracingShader shader, string rayGen, uint w, uint h, uint d)
+        {
+            if (shader != null && RtLog != null)
+            {
+                long key = ((long)shader.GetInstanceID() << 20) ^ (rayGen?.GetHashCode() ?? 0);
+                if (RayGenSeen.Add(key))
+                    RtLog.LogInfo($"DispatchRays: first {shader.name}:{rayGen} ({w}x{h}x{d}) at frame {Time.frameCount}, scene '{SceneManager.GetActiveScene().name}': its pipeline compiles on the render thread now");
+            }
+            cmd.DispatchRays(shader, rayGen, w, h, d);
+        }
 
         private string _autoScene;
         private bool _quit;
@@ -139,6 +164,7 @@ namespace UltraRT
             // relight: pathtrace there would compile RayGenPT (up to ~30 s) at startup only to run without RR (since 2026-11-20).
             string pluginDir = Path.GetDirectoryName(Info.Location) ?? "";
             Logger.LogInfo($"UltraRT {PluginVersion.Number} in {pluginDir}");
+            RtLog = Logger;
             bool nvidia = SystemInfo.graphicsDeviceVendor.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
             bool nonRtx = nvidia && IsNonRtxNvidia(SystemInfo.graphicsDeviceName);
             bool rrPresent = nvidia && !nonRtx
@@ -220,6 +246,9 @@ namespace UltraRT
                 }
                 else Logger.LogWarning($"GPU timer unavailable: {gpuError}");
             }
+            if (_noRayQuery)
+                Logger.LogInfo("RayQuery bridge disabled (-ultrart-norq): Volumetrics.raytrace / ParticleLight.raytrace");
+            else
             {
                 // Native D3D12 cs_6_5 inline RayQuery bridge (Volumetrics + ParticleLight): bypasses Unity's DispatchRays SBT rebuild.
                 var nativePath = Path.Combine(Path.GetDirectoryName(Info.Location) ?? "", GpuTimer.DllName);
@@ -340,6 +369,7 @@ namespace UltraRT
                     case "-ultrart-logfixtures": _logFixtures = true; break;
                     case "-ultrart-log-light-toggles": _logLightToggles = true; break; // diagnostics: lights switching on/off, per-frame cine exposure
                     case "-ultrart-noportals": _portals = false; break;
+                    case "-ultrart-norq": _noRayQuery = true; break; // no native RayQuery bridge (RayQueryBridge.cs): the .raytrace fallbacks
                     case "-ultrart-noportallayer": SceneProxies.TracePortalLayer = false; break;
                     case "-ultrart-portal-hops": int.TryParse(Next(), out _portalHops); break;
                     case "-ultrart-rtmirrors": _rtMirrors = true; break;
@@ -571,6 +601,7 @@ namespace UltraRT
                 Logger.LogInfo($"ResetScene: disposed in {sw.Elapsed.TotalMilliseconds:F1} ms");
             }
             _proxies = null;
+            _rayQuery?.InvalidateTlas(); // the old RTAS's TLAS address must not reach a RayQuery dispatch (RayQuery.cpp)
             PortalRasterSkip.Active = false; // the game's portal views render again until the next traced frame
             _glSlowLogs = 0; _longFrameLogs = 0;
             PortalRasterSkip.Proxies = null;
@@ -1100,7 +1131,7 @@ namespace UltraRT
             VfxFrameReset(cam);         // screen effects, after it (Plugin.Vfx.cs)
             SceneProxies.PortalRasterTrim = _portalRasterTrim;
             bool rtReplaceActive = _proxies?.Rtas != null && _viewEnabled && _ptShader != null && _compositeMat != null
-                && _proxies.Rtas.GetInstanceCount() > 0 && Modes[_mode].kind == Kind.Denoised;
+                && RtasHasSceneInstances && Modes[_mode].kind == Kind.Denoised;
             _proxies?.ApplyPortalRasterTrim(rtReplaceActive);
             // Raster skip: our callback runs before PortalManagerV2's (registered at plugin start, the game's per level), so
             // this frame's PortalRenderV2.Render already sees the new state, also on the frame RT turns off.
@@ -1111,6 +1142,17 @@ namespace UltraRT
             Shader.SetGlobalInt(PortalOwnId, skip ? 1 : 0);
             if (_proxies?.Rtas == null || !_viewEnabled || _ptShader == null || _compositeMat == null) return;
             if (_proxies.Rtas.GetInstanceCount() == 0) return; // dispatching against an empty RTAS hangs the GPU
+            if (!RtasHasSceneInstances)
+            {
+                // Only the warm hit groups (mask 0, invisible to every ray): nothing to trace or light (Intro, a loading
+                // scene). The game's own frame shows, and no ray tracing pipeline is compiled for an empty scene.
+                if (_emptySkipLoggedFor != _proxies)
+                {
+                    _emptySkipLoggedFor = _proxies;
+                    Logger.LogInfo($"RT trace skipped in '{SceneManager.GetActiveScene().name}': the RTAS holds only {_proxies.Rtas.GetInstanceCount()} warm hit-group instance(s), no scene geometry");
+                }
+                return;
+            }
             LogLongFrame();
 
             try { Trace(); }
@@ -1121,6 +1163,11 @@ namespace UltraRT
                 _viewEnabled = false;
             }
         }
+
+        /// <summary>The RTAS holds more than the warm hit groups' hidden instances (SceneProxies.WarmHitGroups.cs): there is
+        /// scene geometry to trace. With plugin._warmHitGroups=0 this is just "not empty".</summary>
+        private bool RtasHasSceneInstances =>
+            _proxies?.Rtas != null && (long)_proxies.Rtas.GetInstanceCount() > Mathf.Max(0, _proxies.WarmHitGroupCount);
 
         // Frames over 100 ms while tracing (docs/performance.md, "Combat stalls"): what changed in the RTAS around them.
         private int _longFrameLogs, _lfLastInstances, _lfPrevInstances;
@@ -1802,38 +1849,38 @@ namespace UltraRT
                 // "Warm-up"): do it now, on the session's first trace, at one pixel. RayGen below rewrites that pixel.
                 _ptPrewarmed = true;
                 _ptPrewarmFrame = Time.frameCount;
-                _cmd.DispatchRays(shader, "RayGenPT", 1, 1, 1);
+                DispatchRaysLogged(_cmd, shader, "RayGenPT", 1, 1, 1);
             }
             else if (full) _ptPrewarmed = true;
             // Lights imaged through portals (Plugin.PortalLights.cs) have their own ray generations, RayGenImg / RayGenPTImg:
             // compiled into RayGen / RayGenPT, that code cost ~0.1 ms of dispatch in every scene without any
             // (docs/performance.md, "2026-11-20 batch"). Their pipelines compile on first dispatch too: warmed at one pixel
-            // on the session's first trace (the main menu) and on the first frame of a level with portal sides, for the
-            // mode in use, so the first image doesn't stall the frame it appears in.
+            // on the first traced frame of a level with portal sides, for the mode in use (and RayGenPTImg from relight when
+            // pathtrace is wanted this session), so the first image doesn't stall the frame it appears in. Only there: until
+            // 2026-12 the session's first trace warmed them too, so Intro (no portals, nothing but the warm hit groups) and
+            // -ultrart-noportals sessions compiled RayGenImg before anything else.
             bool imgEntry = pt && PortalLightImages > 0;
-            if (pt && _ptSettings.prewarm && _portalLights)
+            bool portalScene = _portals && _portalLights && _proxies != null && _proxies.PortalSideCount > 0;
+            if (pt && _ptSettings.prewarm && portalScene)
             {
-                int bit = full ? 2 : 1;
-                bool want = (_imgPrewarmed & bit) == 0 && (_imgPrewarmFirst || (_proxies != null && _proxies.PortalSideCount > 0));
-                if (!full && _imgPrewarmFirst && _ptPrewarmWanted && (_imgPrewarmed & 2) == 0)
+                if (!full && _ptPrewarmWanted && (_imgPrewarmed & 2) == 0)
                 {
                     _imgPrewarmed |= 2;
-                    _cmd.DispatchRays(shader, "RayGenPTImg", 1, 1, 1);
+                    DispatchRaysLogged(_cmd, shader, "RayGenPTImg", 1, 1, 1);
                 }
-                _imgPrewarmFirst = false;
-                if (want && !imgEntry)
+                int bit = full ? 2 : 1;
+                if ((_imgPrewarmed & bit) == 0)
                 {
                     _imgPrewarmed |= bit;
-                    _cmd.DispatchRays(shader, full ? "RayGenPTImg" : "RayGenImg", 1, 1, 1);
+                    if (!imgEntry) DispatchRaysLogged(_cmd, shader, full ? "RayGenPTImg" : "RayGenImg", 1, 1, 1); // else the main dispatch below compiles it
                 }
-                else if (imgEntry) _imgPrewarmed |= bit;
             }
             _cmd.BeginSample(SampleTrace);
             _gpu?.Begin(_cmd, SlotDispatch);
             string entry = pt && _lightSampling.ActiveMode == LightSamplingMode.Reference
                 ? "RayGenRef"
                 : pt && full ? (imgEntry ? "RayGenPTImg" : "RayGenPT") : imgEntry ? "RayGenImg" : "RayGen";
-            _cmd.DispatchRays(shader, entry, (uint)w, (uint)h, 1);
+            DispatchRaysLogged(_cmd, shader, entry, (uint)w, (uint)h, 1);
             _rtTracedFrame = Time.frameCount; // white orb shells follow it (SceneProxies.OrbShells.cs)
             RequestRayCounts(pt, w, h, (full ? "pathtrace" : kind == Kind.Denoised ? "relight/pt-dn" : kind.ToString()) + (_transRect ? "" : ", transRect off")); // plugin._rayCounts=1 (Plugin.RayCounts.cs)
             _gpu?.End(_cmd, SlotDispatch);
@@ -1981,7 +2028,7 @@ namespace UltraRT
             _cmd.SetRayTracingVectorParam(_debugShader, "_CamPos", _camera.transform.position);
             _cmd.SetRayTracingIntParam(_debugShader, "_Mode", 1);
             _cmd.SetRayTracingFloatParam(_debugShader, "_DepthScale", 150f);
-            for (int k = 0; k < _diagDispatches; k++) _cmd.DispatchRays(_debugShader, "RayGen", 1, 1, 1);
+            for (int k = 0; k < _diagDispatches; k++) DispatchRaysLogged(_cmd, _debugShader, "RayGen", 1, 1, 1);
         }
 
         // Debug markers (visible in PIX/RenderDoc). Unity's Recorder reports 0 GPU time in this release player;

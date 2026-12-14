@@ -52,6 +52,9 @@ namespace UltraRT
         /// <summary>This frame uses UltraRT's denoiser only because RR's feature is being created (Plugin.Remod.cs).</summary>
         private bool _rrWarming;
         private float _rrWarmSince = -1f;
+        /// <summary>The feature sizes last reported as given up (DlssRR.FeatureFailed), and whether AllocError was logged.</summary>
+        private string _rrFailedLogged;
+        private bool _rrAllocLogged;
 
         private void ParseDlssArgs()
         {
@@ -217,12 +220,20 @@ namespace UltraRT
                 _rr.EmissionOutside = _rrEmitOutside;
                 // NVIDIA's rule: 8 x (output / render)^2 phases (72 at 3x); never fewer than the configured count.
                 _rr.JitterPhases = name == PathTraceModeName ? Mathf.Max(_rrJitterPhases, Mathf.CeilToInt(8f / Mathf.Max(0.04f, _ptSettings.scaleRR * _ptSettings.scaleRR))) : _rrJitterPhases;
-                if (_rrWarm)
+                bool full = name == PathTraceModeName;
+                TraceDims(true, TraceScaleFor(full, true), _rr.ExactGrid, depthBuf, out int tw, out int th, out int gx, out int gy, out var gs, out _, out _);
+                if (_rr.FeatureFailed(tw, th, new Vector2Int(gx, gy), gs, depthBuf.width, depthBuf.height))
+                {
+                    // Creating the feature for these sizes failed too often (native side: twice for these sizes, six times in
+                    // all = RR off for the session; a GPU without the memory for it). UltraRT's denoiser, without a warm-up wait.
+                    string key = $"{tw}x{th}->{depthBuf.width}x{depthBuf.height}";
+                    if (_rrFailedLogged != key) { _rrFailedLogged = key; Logger.LogWarning($"DLSS Ray Reconstruction: feature creation for {key} gave up ({_rr.Status}); UltraRT's denoiser instead"); }
+                    want = false;
+                }
+                else if (_rrWarm)
                 {
                     // The feature for this frame's sizes must exist: if not, it is created on the native worker thread and this
                     // frame (and the next few) use UltraRT's denoiser instead of the render thread stalling.
-                    bool full = name == PathTraceModeName;
-                    TraceDims(true, TraceScaleFor(full, true), _rr.ExactGrid, depthBuf, out int tw, out int th, out int gx, out int gy, out var gs, out _, out _);
                     warming = !_rr.EnsureFeatureAsync(tw, th, new Vector2Int(gx, gy), gs, depthBuf.width, depthBuf.height);
                 }
             }
@@ -288,6 +299,7 @@ namespace UltraRT
             _gpu?.Begin(_cmd, SlotRR);
             bool ok = _rr.Execute(_cmd, inputs, _gpu, SlotRREval);
             _gpu?.End(_cmd, SlotRR);
+            if (!ok && _rr.AllocError != null && !_rrAllocLogged) { _rrAllocLogged = true; Logger.LogError($"DLSS {_rr.AllocError}"); Toast("DLSS Ray Reconstruction off: out of video memory"); }
             if (!ok || !_rr.BloomWritten) _vfxHdr = null; // screen effects: no HDR bloom source this frame (Plugin.Vfx.cs)
             if (!ok) return false;
             HdrSubmitRR(); // HDR display gain map, written by Finish (Plugin.Hdr.cs)

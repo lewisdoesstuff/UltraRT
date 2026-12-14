@@ -112,6 +112,36 @@ namespace
     struct WarmRequest { int renderW, renderH, outW, outH, preset, quality; };
     WarmRequest s_Warm = {};
 
+    // ---- feature-creation failures (render thread or worker, under s_NgxCs). A configuration whose creation failed
+    // kMaxConfigFails times is not tried again; kMaxTotalFails failures in all turn RR off for the session (s_State -1),
+    // so a GPU without the memory for it (a 4 GB laptop part) falls back to UltraRT's denoiser instead of retrying the
+    // warm-up every frame.
+    constexpr int kMaxConfigFails = 2, kMaxTotalFails = 6, kFailSlots = 8;
+    struct FailEntry { WarmRequest key; int fails; };
+    FailEntry s_Fails[kFailSlots] = {};
+    int s_FailNext = 0;
+    volatile LONG s_TotalFails = 0;
+    volatile LONG s_RrDisabled = 0; // 1: no more feature creation this session (see status)
+
+    bool SameKey(const WarmRequest& a, const WarmRequest& b)
+    {
+        return a.renderW == b.renderW && a.renderH == b.renderH && a.outW == b.outW && a.outH == b.outH && a.preset == b.preset &&
+               a.quality == b.quality;
+    }
+
+    FailEntry* FindFail(const WarmRequest& k)
+    {
+        for (FailEntry& e : s_Fails) if (e.fails > 0 && SameKey(e.key, k)) return &e;
+        return nullptr;
+    }
+
+    bool ConfigFailed(const WarmRequest& k)
+    {
+        if (InterlockedCompareExchange(&s_RrDisabled, 0, 0)) return true;
+        FailEntry* e = FindFail(k);
+        return e && e->fails >= kMaxConfigFails;
+    }
+
     double NowMs()
     {
         static LARGE_INTEGER freq = {};
@@ -211,13 +241,16 @@ namespace
         {
             AppendLog("release: GPU did not finish the last evaluate within 2 s; leaking the feature");
             s_Feature = nullptr;
+            // No feature any more, whatever happened to its memory: the sizes and the state must not say otherwise.
+            s_FeatW = s_FeatH = s_FeatOutW = s_FeatOutH = 0;
+            InterlockedCompareExchange(&s_State, 1, 2);
             return;
         }
         NVSDK_NGX_Result r = NVSDK_NGX_D3D12_ReleaseFeature(s_Feature);
         if (NVSDK_NGX_FAILED(r)) AppendLog("ReleaseFeature failed");
         s_Feature = nullptr;
         s_FeatW = s_FeatH = s_FeatOutW = s_FeatOutH = 0;
-        if (s_State == 2) InterlockedExchange(&s_State, 1);
+        InterlockedCompareExchange(&s_State, 1, 2);
     }
 
     void JoinWorker()
@@ -249,6 +282,10 @@ namespace
         s_NgxInit = false;
         s_NgxFailed = false;
         s_Device = nullptr;
+        for (FailEntry& e : s_Fails) e = {};
+        s_FailNext = 0;
+        InterlockedExchange(&s_TotalFails, 0);
+        InterlockedExchange(&s_RrDisabled, 0);
         InterlockedExchange(&s_State, 0);
     }
 
@@ -314,7 +351,8 @@ namespace
         if (FAILED(s_Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s_Alloc[0], nullptr, IID_PPV_ARGS(&s_List))))
         { SetStatus("CreateCommandList failed"); return false; }
         s_List->SetName(L"UltraRT DLSS");
-        s_List->Close();
+        HRESULT hr = s_List->Close();
+        if (FAILED(hr)) { SetStatus("command list Close failed (hr=0x%08X)", (unsigned)hr); s_List->Release(); s_List = nullptr; return false; }
         return true;
     }
 
@@ -324,10 +362,36 @@ namespace
                s_FeatPreset == preset && s_FeatQuality == quality;
     }
 
+    // A creation failed (or its commands never reached the GPU): count it against the configuration and in total.
+    void NoteFeatureFailure(const WarmRequest& k)
+    {
+        FailEntry* e = FindFail(k);
+        if (!e)
+        {
+            e = &s_Fails[s_FailNext];
+            s_FailNext = (s_FailNext + 1) % kFailSlots;
+            *e = { k, 0 };
+        }
+        e->fails++;
+        LONG total = InterlockedIncrement(&s_TotalFails);
+        if (total >= kMaxTotalFails && !InterlockedExchange(&s_RrDisabled, 1))
+        {
+            InterlockedExchange(&s_State, -1);
+            SetStatus("Ray Reconstruction disabled for this session: %ld feature creations failed (last %dx%d -> %dx%d, preset %d, "
+                      "quality %d; too little video memory?). UltraRT's denoiser is used instead", total, k.renderW, k.renderH,
+                      k.outW, k.outH, k.preset, k.quality);
+        }
+        else if (e->fails == kMaxConfigFails)
+            SetStatus("Ray Reconstruction %dx%d -> %dx%d (preset %d, quality %d): creation failed %d times, not retried for these sizes",
+                      k.renderW, k.renderH, k.outW, k.outH, k.preset, k.quality, e->fails);
+    }
+
     bool EnsureFeature(ID3D12GraphicsCommandList* cl, const DlssFrame& f, const char* where = "render")
     {
         if (FeatureMatches(f.renderW, f.renderH, f.outW, f.outH, f.preset, f.quality))
             return true;
+        const WarmRequest key = { f.renderW, f.renderH, f.outW, f.outH, f.preset, f.quality };
+        if (ConfigFailed(key)) return false; // logged when it gave up
         ReleaseFeature();
         double t0 = NowMs();
         unsigned preset = (unsigned)(f.preset < 0 ? 0 : f.preset);
@@ -351,10 +415,12 @@ namespace
         if (NVSDK_NGX_FAILED(r) || !s_Feature)
         {
             s_Feature = nullptr;
-            SetStatus("CreateFeature(RayReconstruction %dx%d -> %dx%d, preset %d, quality %d) failed: %s",
-                      f.renderW, f.renderH, f.outW, f.outH, f.preset, f.quality, ResultText(r));
+            SetStatus("CreateFeature(RayReconstruction %dx%d -> %dx%d, preset %d, quality %d) failed on the %s thread: %s",
+                      f.renderW, f.renderH, f.outW, f.outH, f.preset, f.quality, where, ResultText(r));
+            NoteFeatureFailure(key);
             return false;
         }
+        if (FailEntry* e = FindFail(key)) e->fails = 0; // it works after all: a later failure starts counting again
         s_FeatW = f.renderW; s_FeatH = f.renderH; s_FeatOutW = f.outW; s_FeatOutH = f.outH;
         s_FeatPreset = f.preset; s_FeatQuality = f.quality;
         InterlockedExchange(&s_State, 2);
@@ -393,8 +459,9 @@ namespace
         double t0 = NowMs();
         bool ok = s_NgxInit || (!s_NgxFailed && InitNgx());
         const WarmRequest w = s_Warm;
-        if (ok && w.renderW > 0 && !FeatureMatches(w.renderW, w.renderH, w.outW, w.outH, w.preset, w.quality))
+        if (ok && w.renderW > 0 && !FeatureMatches(w.renderW, w.renderH, w.outW, w.outH, w.preset, w.quality) && !ConfigFailed(w))
         {
+            bool leak = false; // the GPU may still use these objects: never release them (see the wait below)
             ID3D12CommandQueue* q = nullptr;
             ID3D12CommandAllocator* alloc = nullptr;
             ID3D12GraphicsCommandList* list = nullptr;
@@ -440,22 +507,79 @@ namespace
                     }
                     else AppendLog("warm-up: could not create the evaluate's textures; skipped");
                 }
-                list->Close();
-                ID3D12CommandList* lists[] = { list };
-                q->ExecuteCommandLists(1, lists);
-                q->Signal(fence, 1);
-                // The feature's first use (on Unity's queue) must see its initialisation done.
-                if (fence->GetCompletedValue() < 1 && SUCCEEDED(fence->SetEventOnCompletion(1, ev))) WaitForSingleObject(ev, 10000);
-                for (ID3D12Resource* t : tex) if (t) t->Release();
-                if (!created) AppendLog("warm-up: feature creation failed (it is retried on the render thread)");
-                else { char b[128]; snprintf(b, sizeof b, "warm-up: first evaluate %.0f ms (CPU + GPU, own queue)", NowMs() - tEval); AppendLog(b); }
+                char b[256];
+                HRESULT hr = list->Close();
+                if (FAILED(hr))
+                {
+                    // Nothing reached the GPU, so the feature's initialisation commands never ran: it can't be used.
+                    snprintf(b, sizeof b, "warm-up: command list Close failed (hr=0x%08X); the feature is dropped", (unsigned)hr);
+                    AppendLog(b);
+                    if (created) { ReleaseFeature(); created = false; NoteFeatureFailure(w); }
+                }
+                else
+                {
+                    ID3D12CommandList* lists[] = { list };
+                    q->ExecuteCommandLists(1, lists);
+                    hr = q->Signal(fence, 1);
+                    if (FAILED(hr))
+                    {
+                        // Submitted but no way to know when it is done: keep everything alive (a small leak) rather than
+                        // free memory the GPU may still be using, and don't let the render thread use the feature.
+                        snprintf(b, sizeof b, "warm-up: queue Signal failed (hr=0x%08X, device removed reason 0x%08X); leaking the warm-up objects",
+                                 (unsigned)hr, (unsigned)s_Device->GetDeviceRemovedReason());
+                        AppendLog(b);
+                        leak = true;
+                    }
+                    else
+                    {
+                        // The feature's first use (on Unity's queue) must see its initialisation done.
+                        DWORD wr = WAIT_OBJECT_0;
+                        if (fence->GetCompletedValue() < 1)
+                        {
+                            if (FAILED(fence->SetEventOnCompletion(1, ev))) wr = WAIT_FAILED;
+                            else
+                            {
+                                wr = WaitForSingleObject(ev, 10000);
+                                if (wr == WAIT_TIMEOUT)
+                                {
+                                    AppendLog("warm-up: GPU not done after 10 s; waiting up to 50 s more");
+                                    wr = WaitForSingleObject(ev, 50000);
+                                }
+                            }
+                        }
+                        if (wr != WAIT_OBJECT_0 && fence->GetCompletedValue() < 1)
+                        {
+                            snprintf(b, sizeof b, "warm-up: GPU did not finish the warm-up (wait result 0x%08X, device removed reason 0x%08X); "
+                                     "leaking its objects, Ray Reconstruction off for this session", (unsigned)wr, (unsigned)s_Device->GetDeviceRemovedReason());
+                            AppendLog(b);
+                            leak = true;
+                        }
+                    }
+                    if (leak)
+                    {
+                        // A feature whose initialisation may not have run must not be evaluated, nor released under the
+                        // GPU's feet: forget it (leaked with the rest) and stop using RR.
+                        s_Feature = nullptr;
+                        s_FeatW = s_FeatH = s_FeatOutW = s_FeatOutH = 0;
+                        created = false;
+                        InterlockedExchange(&s_RrDisabled, 1);
+                        InterlockedExchange(&s_State, -1);
+                        SetStatus("Ray Reconstruction disabled: the warm-up's GPU work did not complete (see the log)");
+                    }
+                }
+                if (!leak) for (ID3D12Resource* t : tex) if (t) t->Release();
+                if (!created && !leak) AppendLog("warm-up: feature creation failed (retried on the render thread unless these sizes failed twice)");
+                else if (created) { snprintf(b, sizeof b, "warm-up: first evaluate %.0f ms (CPU + GPU, own queue)", NowMs() - tEval); AppendLog(b); }
             }
             else AppendLog("warm-up: could not create a command queue; the feature is created on the render thread");
-            if (fence) fence->Release();
-            if (list) list->Release();
-            if (alloc) alloc->Release();
-            if (q) q->Release();
-            if (ev) CloseHandle(ev);
+            if (!leak)
+            {
+                if (fence) fence->Release();
+                if (list) list->Release();
+                if (alloc) alloc->Release();
+                if (q) q->Release();
+                if (ev) CloseHandle(ev);
+            }
         }
         char buf[160];
         snprintf(buf, sizeof buf, "warm-up done in %.0f ms (NGX %s, feature %s)", NowMs() - t0, s_NgxInit ? "ready" : "failed",
@@ -589,14 +713,29 @@ namespace
             if (warned++ < 5) AppendLog("evaluate skipped: command allocator still in flight");
             return;
         }
+        HRESULT hr = s_Alloc[i]->Reset();
+        if (FAILED(hr)) { static int warned = 0; if (warned++ < 5) SetStatus("evaluate skipped: command allocator Reset failed (hr=0x%08X)", (unsigned)hr); return; }
+        hr = s_List->Reset(s_Alloc[i], nullptr);
+        if (FAILED(hr)) { static int warned = 0; if (warned++ < 5) SetStatus("evaluate skipped: command list Reset failed (hr=0x%08X)", (unsigned)hr); return; }
         s_AllocCur = (s_AllocCur + 1) % kAllocRing;
-        s_Alloc[i]->Reset();
-        s_List->Reset(s_Alloc[i], nullptr);
         LogStates(f);
+        bool hadFeature = s_Feature != nullptr && FeatureMatches(f.renderW, f.renderH, f.outW, f.outH, f.preset, f.quality);
         bool ok = EnsureFeature(s_List, f);
         NVSDK_NGX_Result r = NVSDK_NGX_Result_Fail;
         if (ok) r = Evaluate(s_List, f);
-        s_List->Close();
+        hr = s_List->Close();
+        if (FAILED(hr))
+        {
+            static int warned = 0;
+            if (warned++ < 5) SetStatus("evaluate dropped: command list Close failed (hr=0x%08X)", (unsigned)hr);
+            // A feature created into this list never had its initialisation run: drop it (nothing of it reached the GPU).
+            if (ok && !hadFeature)
+            {
+                ReleaseFeature();
+                NoteFeatureFailure({ f.renderW, f.renderH, f.outW, f.outH, f.preset, f.quality });
+            }
+            return;
+        }
         UnityGraphicsD3D12ResourceState st[8] = {};
         ID3D12Resource* in[8];
         int n = CollectInputs(f, in);
@@ -709,9 +848,11 @@ ULTRART_API int UltraRT_Dlss_Configure(const wchar_t* dllDir, const wchar_t* dat
 // to do (already done, NGX failed, no D3D12 interface).
 ULTRART_API int UltraRT_Dlss_Warm(int renderW, int renderH, int outW, int outH, int preset, int quality)
 {
-    if (!s_HaveApi || s_NgxFailed) return 0;
+    if (!s_HaveApi || s_NgxFailed || InterlockedCompareExchange(&s_RrDisabled, 0, 0)) return 0;
     EnsureCs();
     if (InterlockedCompareExchange(&s_Busy, 0, 0)) return 1;
+    // These sizes failed to create too often (read without the lock, as below: at worst one redundant warm-up).
+    if (renderW > 0 && ConfigFailed({ renderW, renderH, outW, outH, preset, quality })) return 0;
     // Nothing to do? (Read without the lock: only the render thread and the worker change these, and the worker isn't
     // running; a render thread change in between only costs a redundant warm-up.)
     if (s_NgxInit && (renderW <= 0 || FeatureMatches(renderW, renderH, outW, outH, preset, quality))) return 0;
@@ -730,6 +871,13 @@ ULTRART_API int UltraRT_Dlss_FeatureReady(int renderW, int renderH, int outW, in
 {
     if (InterlockedCompareExchange(&s_Busy, 0, 0)) return 0;
     return FeatureMatches(renderW, renderH, outW, outH, preset, quality) ? 1 : 0;
+}
+
+// 1 if creating the feature for these sizes failed too often to be tried again, or RR is off for the session after too
+// many failures (docs/dlss.md, "Warm-up"): the C# side then uses UltraRT's denoiser without waiting for RR.
+ULTRART_API int UltraRT_Dlss_FeatureFailed(int renderW, int renderH, int outW, int outH, int preset, int quality)
+{
+    return ConfigFailed({ renderW, renderH, outW, outH, preset, quality }) ? 1 : 0;
 }
 
 ULTRART_API int UltraRT_Dlss_GetEventBase() { return kEventBase; }

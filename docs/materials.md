@@ -560,7 +560,7 @@ the glass, tinted; the leading (dark texels) blocks.
 - **Transparent stained glass** (`StainedGlass1A 10-19`, mask 0x10) was never in a shadow ray's mask, so it cast no
   shadow at all. Its instances now also carry the geometry bit (`DynamicProxy.ShadowMask`, static transparent parts in
   StaticGroups) with every enabled submesh running the any-hit, which lets every ray through except shadow rays (tint)
-  and the transparent pass's own (`ULTRART_PAYLOAD_TRANSPARENT`, PathTrace `TraceTransparent`).
+  and the transparent pass's own (`ULTRART_PAYLOAD_TRANSPARENT`, PathTrace `TransparentHit`, formerly `TraceTransparent`).
 - **Switches**: `[Materials] StainedGlass` (default on), `-ultrart-glass on|off`, `-ultrart-glass-gain F` (default
   1.5), bench `glass.gain=2`, `glass.enabled=0` (the gain goes to 0: opaque glass blocks again, transparent glass casts
   nothing; the instance masks stay until the next level load). `-ultrart-glass-extra GLOB` (diagnostic): every
@@ -811,7 +811,7 @@ flesh this adds a crimson **wrap term** around each light's terminator: the ligh
 curved flesh and its shaded side turns deep red, while the side facing the light is unchanged. It is a few ALU
 operations per light evaluation and adds no ray. Code: `UltraRTLights.hlsl` (`FleshScatter`, `FleshSssBegin` /
 `FleshSssEnd`, the wrap in `LightEvalRaw` and `EmissiveEval`, the relaxed below-the-surface test in `LightShadowSetup`),
-`PathTrace.raytrace` (around the primary hit's `DirectLighting` / `PtMoreDirect`), `Plugin.Materials.cs`
+`PathTrace.raytrace` (around the primary hit's `DirectLighting` / `PtLightSamples`, formerly `PtMoreDirect`), `Plugin.Materials.cs`
 (`_UltraRTFleshSss`), `MaterialMaps.cs` (`MaterialMapSettings.fleshSss`, `fleshWrap`, `fleshRim`). Suites
 `bench/suites/flesh-sss.json` (looks) and `flesh-sss-perf.json` (cost, `-Perf`).
 
@@ -848,8 +848,7 @@ Without the cap, strength 8 lit a pillar edge beside a light flat red. The optio
   away from a light that the geometry still faces. There the scatter softens normal-map crevices with red, as tissue
   does. Unshadowed lights (fill lights, `l3.z > 0.5`) keep the plain `nl > 0` test, because they would reach
   through walls.
-- **Where.** Only the primary hit's direct light: relight's `DirectLighting`, pathtrace's `DirectLighting` +
-  `PtMoreDirect` (`g_SssWrap` is reset right after). Bounce, reflection, radiance-cache and particle evaluations keep
+- **Where.** Only the primary hit's direct light: relight's `DirectLighting` and pathtrace's multi-sample `DirectLighting` loop (`PtLightSamples`, formerly `PtMoreDirect`; `g_SssWrap` is reset right after). Bounce, reflection, radiance-cache and particle evaluations keep
   plain Lambert. It works the same in relight and pathtrace, with DLSS RR or UltraRT's denoiser (the scatter is part
   of the demodulated lighting). Vertex displacement and the RTAS are untouched: 3-2's displaced walls (DynamicGeometry)
   and the static-batched flesh are shaded on the geometry they already have.

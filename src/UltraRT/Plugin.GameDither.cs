@@ -63,6 +63,7 @@ namespace UltraRT
 
         private void OnDestroy()
         {
+            ViewmodelShutdown();
             ReleaseGameDither();
             Shader.SetGlobalVector(OutDitherId, Vector4.zero);
             PortalRasterSkip.Active = false; // the game's portal views render again (docs/portals.md, "Raster skip")

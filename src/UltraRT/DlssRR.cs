@@ -80,7 +80,7 @@ namespace UltraRT
         private readonly LongFn _evalCount;
         private readonly PtrFn _getStatus;
         private readonly TakeLogFn _takeLog;
-        private readonly SizesFn _warm, _featureReady;
+        private readonly SizesFn _warm, _featureReady, _featureFailed;
         private readonly IntFn _isBusy;
         private readonly byte[] _logBuf = new byte[16384];
         private readonly float[] _w2v = new float[16], _v2c = new float[16];
@@ -98,6 +98,9 @@ namespace UltraRT
         private Matrix4x4 _prevViewProj;
         private Vector2 _prevJitter;
         private bool _disposed;
+        /// <summary>RR's textures could not be allocated (video memory): RR is off for the session (<see cref="State"/> -1,
+        /// <see cref="Status"/> says why) and the plugin falls back to UltraRT's denoiser.</summary>
+        private string _allocError;
 
         /// <summary>Halton(2,3) phases (DLSS-RR guide: at least 32). 4 = the temporal upsampler's pattern, (+-0.25, +-0.25): exact
         /// output pixel centres at 2x.</summary>
@@ -152,9 +155,11 @@ namespace UltraRT
         /// bright pixels scaled by HdrGame (display units), and no gain map.</summary>
         public bool HdrNative;
         private RenderTexture _bloomDummy;
-        public int State => _disposed ? -1 : _getState();
+        public int State => _disposed || _allocError != null ? -1 : _getState();
         public long Evaluations => _evalCount();
-        public string Status => Marshal.PtrToStringAnsi(_getStatus()) ?? "";
+        public string Status => _allocError ?? Marshal.PtrToStringAnsi(_getStatus()) ?? "";
+        /// <summary>Why RR's textures could not be allocated, or null (logged once by the plugin).</summary>
+        public string AllocError => _allocError;
         public Vector2 Jitter { get; private set; }
 
         private DlssRR(IntPtr module)
@@ -171,6 +176,8 @@ namespace UltraRT
             _warm = Get<SizesFn>(module, "UltraRT_Dlss_Warm");
             _featureReady = Get<SizesFn>(module, "UltraRT_Dlss_FeatureReady");
             _isBusy = Get<IntFn>(module, "UltraRT_Dlss_IsBusy");
+            IntPtr ff = GetProcAddress(module, "UltraRT_Dlss_FeatureFailed"); // optional: older native builds lack it
+            _featureFailed = ff != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<SizesFn>(ff) : null;
             if (_ring <= 0) throw new InvalidOperationException(Status);
             if (size != Marshal.SizeOf<FrameData>()) throw new InvalidOperationException($"frame struct size mismatch: native {size}, managed {Marshal.SizeOf<FrameData>()}");
         }
@@ -307,6 +314,16 @@ namespace UltraRT
         /// <summary>Why the last EnsureFeatureAsync returned false (log).</summary>
         public string WaitReason { get; private set; } = "";
 
+        /// <summary>Whether creating the feature for this trace failed too often to be tried again (native side: twice for the
+        /// same sizes, or six times in all, which turns RR off for the session). The caller then uses its own denoiser instead
+        /// of waiting for a warm-up that would only fail again (a low-VRAM GPU).</summary>
+        public bool FeatureFailed(int tw, int th, Vector2Int guardPx, Vector2 guardScale, int Ws, int Hs)
+        {
+            if (_disposed || _featureFailed == null) return false;
+            FeatureSizes(tw, th, guardPx, guardScale, Ws, Hs, out int rw, out int rh, out int W, out int H, out _, out _, out _);
+            return _featureFailed(rw, rh, W, H, Preset, QualityFor(rw, W)) != 0;
+        }
+
         /// <summary>Whether a feature exists (any sizes).</summary>
         public bool HasFeature => !_disposed && _getState() == 2;
 
@@ -382,7 +399,7 @@ namespace UltraRT
             int Ws = i.gameDepth.width, Hs = i.gameDepth.height;
             float os = Mathf.Clamp(OutScale, 0.25f, 4f);
             FeatureSizes(tw, th, i.guardPx, i.guardScale, Ws, Hs, out int rw, out int rh, out int W, out int H, out bool exact, out var outOffset, out var traceMap, out var renderOffset);
-            EnsureTargets(rw, rh, W, H, tw, th, Ws, Hs);
+            if (!EnsureTargets(rw, rh, W, H, tw, th, Ws, Hs)) return false; // out of video memory: RR is off now (AllocError)
             var cs = _cs;
             var cam = i.camera;
             var jitter = Jitter;
@@ -499,6 +516,11 @@ namespace UltraRT
                     Release(ref _cutoutPrep);
                     _cutoutPrep = Create(Ws, Hs, RenderTextureFormat.RFloat, "UltraRT Cutout Prep");
                 }
+                // Not allocated (video memory): no cutout pass this frame, Finish ignores _Cutout. Retried next frame.
+                if (_cutout == null || _cutoutPrep == null) { Release(ref _cutout); Release(ref _cutoutPrep); cutout = false; }
+            }
+            if (cutout)
+            {
                 // The plain depth match first (compute: ray tracing shaders can't read the depth buffer); the rays run
                 // only where it fails. Uses the Finish parameters set above.
                 int kp = _kCutoutPrep;
@@ -526,7 +548,7 @@ namespace UltraRT
                 cmd.SetRayTracingVectorParam(rs, "_CutCamPos", cam.transform.position);
                 var fwd = cam.transform.forward;
                 cmd.SetRayTracingVectorParam(rs, "_CutCamFwd", new Vector4(fwd.x, fwd.y, fwd.z, 0f));
-                cmd.DispatchRays(rs, "RayGen", (uint)Ws, (uint)Hs, 1);
+                Plugin.DispatchRaysLogged(cmd, rs, "RayGen", (uint)Ws, (uint)Hs, 1);
                 CutoutFrames++;
             }
             cmd.SetComputeVectorParam(cs, "_Match2", new Vector4(ThinNear, cutout ? 1f : 0f, MatchDebug ? 2f : CutoutDebug ? 1f : 0f, FinishDebug));
@@ -614,57 +636,96 @@ namespace UltraRT
             return 3;
         }
 
-        private void EnsureTargets(int rw, int rh, int W, int H, int tw, int th, int Ws, int Hs)
+        /// <summary>Allocates RR's textures for these sizes. False: one could not be created (video memory; a 4 GB GPU at
+        /// 1440p): every RR texture is released, the pointers cleared, the feature released, and RR is off for the session
+        /// (<see cref="AllocError"/>; State -1), so the plugin uses UltraRT's denoiser instead of retrying each frame.</summary>
+        private bool EnsureTargets(int rw, int rh, int W, int H, int tw, int th, int Ws, int Hs)
         {
+            if (_allocError != null) return false;
             bool render = _color == null || _color.width != rw || _color.height != rh || !_color.IsCreated();
             bool screen = _out == null || _out.width != W || _out.height != H || !_out.IsCreated();
             bool trace = _aeFiltered == null || _aeFiltered.width != tw || _aeFiltered.height != th || !_aeFiltered.IsCreated();
+            string failed = null;
             if (render)
             {
                 Release(ref _color); Release(ref _diffuse); Release(ref _specular); Release(ref _normals); Release(ref _depth); Release(ref _motion); Release(ref _hitDist);
-                _color = Create(rw, rh, RenderTextureFormat.ARGBHalf, "UltraRT RR Color");
-                _diffuse = Create(rw, rh, RenderTextureFormat.ARGB32, "UltraRT RR DiffuseAlbedo");
-                _specular = Create(rw, rh, RenderTextureFormat.ARGB32, "UltraRT RR SpecularAlbedo");
-                _normals = Create(rw, rh, RenderTextureFormat.ARGBHalf, "UltraRT RR NormalRoughness");
-                _depth = Create(rw, rh, RenderTextureFormat.RFloat, "UltraRT RR Depth");
-                _motion = Create(rw, rh, RenderTextureFormat.RGHalf, "UltraRT RR Motion");
-                _hitDist = Create(rw, rh, RenderTextureFormat.RHalf, "UltraRT RR SpecHitDist");
-                _pColor = _color.GetNativeTexturePtr(); _pDiffuse = _diffuse.GetNativeTexturePtr(); _pSpecular = _specular.GetNativeTexturePtr();
-                _pNormals = _normals.GetNativeTexturePtr(); _pDepth = _depth.GetNativeTexturePtr(); _pMotion = _motion.GetNativeTexturePtr();
-                _pHitDist = _hitDist.GetNativeTexturePtr();
+                _pColor = _pDiffuse = _pSpecular = _pNormals = _pDepth = _pMotion = _pHitDist = IntPtr.Zero;
+                _color = Create(rw, rh, RenderTextureFormat.ARGBHalf, "UltraRT RR Color", ref failed);
+                _diffuse = Create(rw, rh, RenderTextureFormat.ARGB32, "UltraRT RR DiffuseAlbedo", ref failed);
+                _specular = Create(rw, rh, RenderTextureFormat.ARGB32, "UltraRT RR SpecularAlbedo", ref failed);
+                _normals = Create(rw, rh, RenderTextureFormat.ARGBHalf, "UltraRT RR NormalRoughness", ref failed);
+                _depth = Create(rw, rh, RenderTextureFormat.RFloat, "UltraRT RR Depth", ref failed);
+                _motion = Create(rw, rh, RenderTextureFormat.RGHalf, "UltraRT RR Motion", ref failed);
+                _hitDist = Create(rw, rh, RenderTextureFormat.RHalf, "UltraRT RR SpecHitDist", ref failed);
+                if (failed == null)
+                {
+                    // Native pointers only of textures that exist (a null one made the native side skip RR without a word).
+                    _pColor = _color.GetNativeTexturePtr(); _pDiffuse = _diffuse.GetNativeTexturePtr(); _pSpecular = _specular.GetNativeTexturePtr();
+                    _pNormals = _normals.GetNativeTexturePtr(); _pDepth = _depth.GetNativeTexturePtr(); _pMotion = _motion.GetNativeTexturePtr();
+                    _pHitDist = _hitDist.GetNativeTexturePtr();
+                    if (_pColor == IntPtr.Zero || _pDiffuse == IntPtr.Zero || _pSpecular == IntPtr.Zero || _pNormals == IntPtr.Zero ||
+                        _pDepth == IntPtr.Zero || _pMotion == IntPtr.Zero || _pHitDist == IntPtr.Zero)
+                        failed = $"render-size inputs {rw}x{rh} (no native texture)";
+                }
                 _historyValid = false;
             }
-            if (screen)
+            if (screen && failed == null)
             {
                 Release(ref _out);
-                _out = Create(W, H, RenderTextureFormat.ARGBHalf, "UltraRT RR Output");
-                _pOut = _out.GetNativeTexturePtr();
+                _pOut = IntPtr.Zero;
+                _out = Create(W, H, RenderTextureFormat.ARGBHalf, "UltraRT RR Output", ref failed);
+                if (failed == null) _pOut = _out.GetNativeTexturePtr();
+                if (failed == null && _pOut == IntPtr.Zero) failed = $"UltraRT RR Output {W}x{H} (no native texture)";
                 _historyValid = false;
             }
-            if (_final == null || _final.width != Ws || _final.height != Hs || !_final.IsCreated())
+            if (failed == null && (_final == null || _final.width != Ws || _final.height != Hs || !_final.IsCreated()))
             {
                 Release(ref _final);
-                _final = Create(Ws, Hs, RenderTextureFormat.ARGBHalf, "UltraRT RR Final");
+                _final = Create(Ws, Hs, RenderTextureFormat.ARGBHalf, "UltraRT RR Final", ref failed);
             }
-            if (trace)
+            if (trace && failed == null)
             {
                 Release(ref _demod);
-                _demod = Create(tw, th, RenderTextureFormat.ARGBHalf, "UltraRT RR Demod");
+                _demod = Create(tw, th, RenderTextureFormat.ARGBHalf, "UltraRT RR Demod", ref failed);
                 Release(ref _aeFiltered); Release(ref _aeAlbedo);
-                _aeFiltered = Create(tw, th, RenderTextureFormat.ARGBHalf, "UltraRT RR AE Lighting");
-                _aeAlbedo = Create(tw, th, RenderTextureFormat.ARGB32, "UltraRT RR AE Albedo");
+                _aeFiltered = Create(tw, th, RenderTextureFormat.ARGBHalf, "UltraRT RR AE Lighting", ref failed);
+                _aeAlbedo = Create(tw, th, RenderTextureFormat.ARGB32, "UltraRT RR AE Albedo", ref failed);
             }
+            if (failed == null) return true;
+            // Partial allocations go, so the memory that is left serves UltraRT's own denoiser; and NGX's feature with them.
+            ReleaseTargets();
+            _allocError = $"Ray Reconstruction off: could not allocate {failed} (video memory?); UltraRT's denoiser is used instead";
+            ReleaseNow();
+            return false;
+        }
+
+        private void ReleaseTargets()
+        {
+            Release(ref _color); Release(ref _diffuse); Release(ref _specular); Release(ref _normals); Release(ref _depth); Release(ref _motion);
+            Release(ref _hitDist); Release(ref _out); Release(ref _final); Release(ref _aeFiltered); Release(ref _aeAlbedo); Release(ref _demod);
+            Release(ref _cutout); Release(ref _cutoutPrep);
+            _pColor = _pDiffuse = _pSpecular = _pNormals = _pDepth = _pMotion = _pHitDist = _pOut = IntPtr.Zero;
+            _historyValid = false;
         }
 
         private static RenderTexture Create(int w, int h, RenderTextureFormat format, string name)
+        {
+            string failed = null;
+            return Create(w, h, format, name, ref failed);
+        }
+
+        /// <summary>A UAV render texture, or null if Create() failed (then <paramref name="failed"/> names the first that did).</summary>
+        private static RenderTexture Create(int w, int h, RenderTextureFormat format, string name, ref string failed)
         {
             var rt = new RenderTexture(w, h, 0, format, RenderTextureReadWrite.Linear)
             {
                 name = name, enableRandomWrite = true, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
                 useMipMap = false, autoGenerateMips = false, hideFlags = HideFlags.HideAndDontSave,
             };
-            rt.Create();
-            return rt;
+            if (rt.Create() && rt.IsCreated()) return rt;
+            failed = failed ?? $"{name} {w}x{h} {format}";
+            Object.Destroy(rt);
+            return null;
         }
 
         private static void Release(ref RenderTexture rt)
@@ -691,9 +752,7 @@ namespace UltraRT
             Graphics.ExecuteCommandBuffer(cmd);
             cmd.Release();
             _disposed = true;
-            Release(ref _color); Release(ref _diffuse); Release(ref _specular); Release(ref _normals); Release(ref _depth); Release(ref _motion);
-            Release(ref _hitDist); Release(ref _out); Release(ref _final); Release(ref _aeFiltered); Release(ref _aeAlbedo); Release(ref _demod);
-            Release(ref _cutout); Release(ref _cutoutPrep);
+            ReleaseTargets();
             _demodUp?.Dispose();
             _demodUp = null;
             _dummy?.Release();

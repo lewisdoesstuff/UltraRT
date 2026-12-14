@@ -198,7 +198,7 @@ namespace UltraRT
             var depth = new Vector4(near, logRange, 1f / logRange, f.linear ? 1f : 0f);
             if (f.lightsChanged) _fast = Mathf.Max(_fast, s.fastFrames);
 
-            bool useRq = s.rayQuery && f.rayQuery != null && f.rayQuery.Ready && f.rayQuery.HasTlas;
+            bool useRq = s.rayQuery && f.rayQuery != null && f.rayQuery.Usable; // the same answer as the caller's binds (RayQueryBridge.Usable)
             if (useRq)
             {
                 var ls = f.lightSampling;
@@ -268,7 +268,7 @@ namespace UltraRT
                 cmd.SetRayTracingIntParam(_rt, IdIsoMask, unchecked((int)IsoLayerMask));
                 cmd.SetRayTracingVectorParam(_rt, IdParams, new Vector4(Mathf.Clamp(s.candidates, 1, 32), f.indirectScale, s.maxSample, s.indirect ? 1f : 0f));
                 cmd.SetRayTracingVectorParam(_rt, IdAmbient, new Vector4(f.ambient.r, f.ambient.g, f.ambient.b, 0));
-                cmd.DispatchRays(_rt, "ParticleLightRayGen", (uint)gx, (uint)gy, (uint)gz);
+                Plugin.DispatchRaysLogged(cmd, _rt, "ParticleLightRayGen", (uint)gx, (uint)gy, (uint)gz);
             }
 
             // Temporal: _out <- filter(raw) blended with _history (last frame's _out); then swap.
